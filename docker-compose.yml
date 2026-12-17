@@ -1,0 +1,14 @@
+services:
+  lsky-lite:
+    build: .
+    image: lsky-lite:latest
+    container_name: lsky-lite
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      - LISTEN_ADDR=:80
+    ports:
+      - "127.0.0.1:8089:80"
+    volumes:
+      - ./data:/data

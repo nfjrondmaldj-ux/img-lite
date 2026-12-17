@@ -1,0 +1,24 @@
+# Runtime persistent data & SQLite databases
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+boot.json
+
+# Frontend dependencies & build artifacts
+web/node_modules/
+web/dist/
+
+# Go compiled binaries
+lsky-lite
+lsky-lite.exe
+*.out
+*.test
+
+# Environment & OS files
+.env
+.DS_Store
+Thumbs.db
+*.zip
+*.sxcu

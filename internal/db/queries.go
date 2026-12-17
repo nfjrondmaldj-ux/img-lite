@@ -1,0 +1,850 @@
+package db
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"lsky-lite/internal/model"
+)
+
+func RandomSlug(n int) string {
+	const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
+	}
+	return string(b)
+}
+
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+const userSelectCols = `id, username, email, password_hash, role, quota_bytes, used_bytes, default_strategy_id, allow_original, tg_chat_id, tg_username, tg_album_id, status, preferences_json, created_at`
+
+func scanUser(scanner interface{ Scan(dest ...any) error }) (*model.User, error) {
+	var u model.User
+	var prefRaw string
+	var allowOrig int
+	err := scanner.Scan(
+		&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role,
+		&u.QuotaBytes, &u.UsedBytes, &u.DefaultStrategyID, &allowOrig,
+		&u.TGChatID, &u.TGUsername, &u.TGAlbumID,
+		&u.Status, &prefRaw, &u.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	u.AllowOriginal = allowOrig == 1 || u.Role == "admin"
+	u.Preferences = model.UserPreferences{
+		DefaultFormat: "markdown",
+		AutoCopy:      true,
+		Theme:         "system",
+	}
+	if prefRaw != "" {
+		_ = json.Unmarshal([]byte(prefRaw), &u.Preferences)
+	}
+	if u.Preferences.DefaultFormat == "" {
+		u.Preferences.DefaultFormat = "markdown"
+	}
+	return &u, nil
+}
+
+func (s *Store) GetUserByID(id int64) (*model.User, error) {
+	row := s.DB().QueryRow(`SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
+	u, err := scanUser(row)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, u.ID).Scan(&u.ImageCount)
+	return u, nil
+}
+
+func (s *Store) GetUserByLogin(login string) (*model.User, error) {
+	login = strings.TrimSpace(login)
+	row := s.DB().QueryRow(`SELECT `+userSelectCols+` FROM users WHERE username = ? OR email = ? LIMIT 1`, login, login)
+	return scanUser(row)
+}
+
+func (s *Store) GetUserByTGChatID(chatID int64) (*model.User, error) {
+	if chatID == 0 {
+		return nil, sql.ErrNoRows
+	}
+	row := s.DB().QueryRow(`SELECT `+userSelectCols+` FROM users WHERE tg_chat_id = ? LIMIT 1`, chatID)
+	u, err := scanUser(row)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, u.ID).Scan(&u.ImageCount)
+	return u, nil
+}
+
+func (s *Store) BindUserTelegram(userID, chatID int64, tgUsername string) error {
+	// Unbind any old user who previously bound this chatID
+	_, _ = s.DB().Exec(`UPDATE users SET tg_chat_id = 0, tg_username = '' WHERE tg_chat_id = ?`, chatID)
+	_, err := s.DB().Exec(`UPDATE users SET tg_chat_id = ?, tg_username = ? WHERE id = ?`, chatID, strings.TrimPrefix(strings.TrimSpace(tgUsername), "@"), userID)
+	return err
+}
+
+func (s *Store) UnbindUserTelegram(userID int64) error {
+	_, err := s.DB().Exec(`UPDATE users SET tg_chat_id = 0, tg_username = '', tg_album_id = 0 WHERE id = ?`, userID)
+	return err
+}
+
+func (s *Store) SetUserTGAlbum(userID, albumID int64) error {
+	_, err := s.DB().Exec(`UPDATE users SET tg_album_id = ? WHERE id = ?`, albumID, userID)
+	return err
+}
+
+func (s *Store) SetUserTGDefaultOriginal(userID int64, orig bool) error {
+	u, err := s.GetUserByID(userID)
+	if err != nil {
+		return err
+	}
+	u.Preferences.TGDefaultOriginal = orig
+	raw, _ := json.Marshal(u.Preferences)
+	_, err = s.DB().Exec(`UPDATE users SET preferences_json = ? WHERE id = ?`, string(raw), userID)
+	return err
+}
+
+func (s *Store) CreateUser(username, email, passwordHash, role string, quotaBytes int64, allowOriginal bool) (*model.User, error) {
+	pref := model.UserPreferences{DefaultFormat: "markdown", AutoCopy: true, Theme: "system"}
+	prefRaw, _ := json.Marshal(pref)
+	now := time.Now().Unix()
+	allowOrigInt := 0
+	if allowOriginal || role == "admin" {
+		allowOrigInt = 1
+	}
+	res, err := s.DB().Exec(
+		`INSERT INTO users (username, email, password_hash, role, quota_bytes, used_bytes, default_strategy_id, allow_original, tg_chat_id, tg_username, tg_album_id, status, preferences_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, 0, 0, ?, 0, '', 0, 'active', ?, ?)`,
+		strings.TrimSpace(username), strings.TrimSpace(strings.ToLower(email)), passwordHash, role, quotaBytes, allowOrigInt, string(prefRaw), now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.GetUserByID(id)
+}
+
+func (s *Store) ListUsers() ([]model.User, error) {
+	rows, err := s.DB().Query(`SELECT ` + userSelectCols + ` FROM users ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []model.User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, *u)
+	}
+	for i := range list {
+		_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, list[i].ID).Scan(&list[i].ImageCount)
+	}
+	return list, nil
+}
+
+func (s *Store) UpdateUserPreferences(userID int64, pref model.UserPreferences, defaultStrategyID int64) error {
+	raw, _ := json.Marshal(pref)
+	_, err := s.DB().Exec(`UPDATE users SET preferences_json = ?, default_strategy_id = ? WHERE id = ?`, string(raw), defaultStrategyID, userID)
+	return err
+}
+
+func (s *Store) UpdateUserPassword(userID int64, newHash string) error {
+	_, err := s.DB().Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID)
+	return err
+}
+
+func (s *Store) AdminUpdateUser(userID int64, role, status string, quotaBytes int64, allowOriginal bool, newPassHash string) error {
+	allowInt := 0
+	if allowOriginal || role == "admin" {
+		allowInt = 1
+	}
+	if newPassHash != "" {
+		_, err := s.DB().Exec(`UPDATE users SET role = ?, status = ?, quota_bytes = ?, allow_original = ?, password_hash = ? WHERE id = ?`, role, status, quotaBytes, allowInt, newPassHash, userID)
+		return err
+	}
+	_, err := s.DB().Exec(`UPDATE users SET role = ?, status = ?, quota_bytes = ?, allow_original = ? WHERE id = ?`, role, status, quotaBytes, allowInt, userID)
+	return err
+}
+
+func (s *Store) DeleteUser(userID int64) error {
+	_, err := s.DB().Exec(`DELETE FROM api_tokens WHERE user_id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB().Exec(`DELETE FROM album_shares WHERE user_id = ?`, userID)
+	_, err = s.DB().Exec(`DELETE FROM albums WHERE user_id = ?`, userID)
+	_, err = s.DB().Exec(`DELETE FROM users WHERE id = ?`, userID)
+	return err
+}
+
+func (s *Store) AdjustUserUsedBytes(userID int64, delta int64) {
+	if userID <= 0 {
+		return
+	}
+	_, _ = s.DB().Exec(`UPDATE users SET used_bytes = CASE WHEN used_bytes + ? < 0 THEN 0 ELSE used_bytes + ? END WHERE id = ?`, delta, delta, userID)
+}
+
+// Invites
+func (s *Store) CreateInvite(quotaBytes int64, maxUses int, expiresAt int64, createdBy int64) (*model.InviteCode, error) {
+	code := "INV-" + strings.ToUpper(RandomSlug(10))
+	now := time.Now().Unix()
+	if maxUses <= 0 {
+		maxUses = 1
+	}
+	res, err := s.DB().Exec(
+		`INSERT INTO invite_codes (code, quota_bytes, max_uses, used_count, expires_at, created_by, created_at) VALUES (?, ?, ?, 0, ?, ?, ?)`,
+		code, quotaBytes, maxUses, expiresAt, createdBy, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &model.InviteCode{
+		ID: id, Code: code, QuotaBytes: quotaBytes, MaxUses: maxUses, UsedCount: 0, ExpiresAt: expiresAt, CreatedBy: createdBy, CreatedAt: now,
+	}, nil
+}
+
+func (s *Store) ListInvites() ([]model.InviteCode, error) {
+	rows, err := s.DB().Query(`SELECT id, code, quota_bytes, max_uses, used_count, expires_at, created_by, created_at FROM invite_codes ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.InviteCode{}
+	for rows.Next() {
+		var ic model.InviteCode
+		if err := rows.Scan(&ic.ID, &ic.Code, &ic.QuotaBytes, &ic.MaxUses, &ic.UsedCount, &ic.ExpiresAt, &ic.CreatedBy, &ic.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ic)
+	}
+	return out, nil
+}
+
+func (s *Store) ConsumeInvite(code string) (int64, error) {
+	code = strings.TrimSpace(code)
+	var ic model.InviteCode
+	err := s.DB().QueryRow(`SELECT id, quota_bytes, max_uses, used_count, expires_at FROM invite_codes WHERE code = ?`, code).
+		Scan(&ic.ID, &ic.QuotaBytes, &ic.MaxUses, &ic.UsedCount, &ic.ExpiresAt)
+	if err != nil {
+		return 0, fmt.Errorf("邀请码无效")
+	}
+	now := time.Now().Unix()
+	if ic.ExpiresAt > 0 && now > ic.ExpiresAt {
+		return 0, fmt.Errorf("邀请码已过期")
+	}
+	if ic.UsedCount >= ic.MaxUses {
+		return 0, fmt.Errorf("邀请码使用次数已达上限")
+	}
+	res, err := s.DB().Exec(`UPDATE invite_codes SET used_count = used_count + 1 WHERE id = ? AND used_count < max_uses`, ic.ID)
+	if err != nil {
+		return 0, err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return 0, fmt.Errorf("邀请码已被用完")
+	}
+	return ic.QuotaBytes, nil
+}
+
+func (s *Store) DeleteInvite(id int64) error {
+	_, err := s.DB().Exec(`DELETE FROM invite_codes WHERE id = ?`, id)
+	return err
+}
+
+// Strategies
+func scanStrategy(scanner interface{ Scan(dest ...any) error }) (*model.Strategy, error) {
+	var st model.Strategy
+	var isDef, admOnly int
+	var cfgRaw string
+	err := scanner.Scan(&st.ID, &st.Name, &st.Driver, &st.URLMode, &st.CustomDomain, &isDef, &admOnly, &cfgRaw, &st.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	st.IsDefault = isDef == 1
+	st.AdminOnly = admOnly == 1
+	if cfgRaw != "" {
+		_ = json.Unmarshal([]byte(cfgRaw), &st.Config)
+	}
+	return &st, nil
+}
+
+func (s *Store) ListStrategies(includeAdminOnly bool) ([]model.Strategy, error) {
+	q := `SELECT id, name, driver, url_mode, custom_domain, is_default, admin_only, config_json, created_at FROM strategies`
+	if !includeAdminOnly {
+		q += ` WHERE admin_only = 0`
+	}
+	q += ` ORDER BY is_default DESC, id ASC`
+	rows, err := s.DB().Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Strategy{}
+	for rows.Next() {
+		st, err := scanStrategy(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *st)
+	}
+	return out, nil
+}
+
+func (s *Store) GetStrategy(id int64) (*model.Strategy, error) {
+	row := s.DB().QueryRow(`SELECT id, name, driver, url_mode, custom_domain, is_default, admin_only, config_json, created_at FROM strategies WHERE id = ?`, id)
+	return scanStrategy(row)
+}
+
+func (s *Store) GetDefaultStrategy(isAdmin bool) (*model.Strategy, error) {
+	q := `SELECT id, name, driver, url_mode, custom_domain, is_default, admin_only, config_json, created_at FROM strategies`
+	if !isAdmin {
+		q += ` WHERE admin_only = 0`
+	}
+	q += ` ORDER BY is_default DESC, id ASC LIMIT 1`
+	row := s.DB().QueryRow(q)
+	return scanStrategy(row)
+}
+
+func (s *Store) SaveStrategy(st model.Strategy) (*model.Strategy, error) {
+	raw, err := json.Marshal(st.Config)
+	if err != nil {
+		return nil, err
+	}
+	isDef := 0
+	if st.IsDefault {
+		isDef = 1
+		_, _ = s.DB().Exec(`UPDATE strategies SET is_default = 0`)
+	}
+	admOnly := 0
+	if st.AdminOnly {
+		admOnly = 1
+	}
+	if st.URLMode == "" {
+		st.URLMode = "proxy"
+	}
+	st.CustomDomain = strings.TrimRight(strings.TrimSpace(st.CustomDomain), "/")
+
+	if st.ID > 0 {
+		_, err = s.DB().Exec(
+			`UPDATE strategies SET name = ?, driver = ?, url_mode = ?, custom_domain = ?, is_default = ?, admin_only = ?, config_json = ? WHERE id = ?`,
+			st.Name, st.Driver, st.URLMode, st.CustomDomain, isDef, admOnly, string(raw), st.ID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return s.GetStrategy(st.ID)
+	}
+	now := time.Now().Unix()
+	res, err := s.DB().Exec(
+		`INSERT INTO strategies (name, driver, url_mode, custom_domain, is_default, admin_only, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		st.Name, st.Driver, st.URLMode, st.CustomDomain, isDef, admOnly, string(raw), now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.GetStrategy(id)
+}
+
+func (s *Store) DeleteStrategy(id int64) error {
+	var imgCount int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE strategy_id = ?`, id).Scan(&imgCount); err != nil {
+		return err
+	}
+	if imgCount > 0 {
+		return fmt.Errorf("该存储策略下仍有 %d 张图片，请先删除图片后再移除策略", imgCount)
+	}
+	var total int
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM strategies`).Scan(&total)
+	if total <= 1 {
+		return fmt.Errorf("至少需要保留一个存储策略")
+	}
+	_, err := s.DB().Exec(`DELETE FROM strategies WHERE id = ?`, id)
+	return err
+}
+
+// Albums & Shares
+func (s *Store) ListAlbums(userID int64) ([]model.Album, error) {
+	rows, err := s.DB().Query(`SELECT id, user_id, name, description, cover_key, created_at FROM albums WHERE user_id = ? ORDER BY id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Album{}
+	for rows.Next() {
+		var a model.Album
+		if err := rows.Scan(&a.ID, &a.UserID, &a.Name, &a.Description, &a.CoverKey, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	for i := range out {
+		_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE album_id = ?`, out[i].ID).Scan(&out[i].ImageCount)
+		if out[i].CoverKey == "" {
+			_ = s.DB().QueryRow(`SELECT img_key FROM images WHERE album_id = ? ORDER BY id DESC LIMIT 1`, out[i].ID).Scan(&out[i].CoverKey)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) GetAlbum(id int64) (*model.Album, error) {
+	var a model.Album
+	err := s.DB().QueryRow(`SELECT id, user_id, name, description, cover_key, created_at FROM albums WHERE id = ?`, id).
+		Scan(&a.ID, &a.UserID, &a.Name, &a.Description, &a.CoverKey, &a.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE album_id = ?`, a.ID).Scan(&a.ImageCount)
+	return &a, nil
+}
+
+func (s *Store) CreateAlbum(userID int64, name, desc string) (*model.Album, error) {
+	now := time.Now().Unix()
+	res, err := s.DB().Exec(`INSERT INTO albums (user_id, name, description, cover_key, created_at) VALUES (?, ?, ?, '', ?)`, userID, strings.TrimSpace(name), strings.TrimSpace(desc), now)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.GetAlbum(id)
+}
+
+func (s *Store) UpdateAlbum(id, userID int64, name, desc string) error {
+	_, err := s.DB().Exec(`UPDATE albums SET name = ?, description = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(name), strings.TrimSpace(desc), id, userID)
+	return err
+}
+
+func (s *Store) DeleteAlbum(id, userID int64, isAdmin bool) error {
+	if !isAdmin {
+		var owner int64
+		if err := s.DB().QueryRow(`SELECT user_id FROM albums WHERE id = ?`, id).Scan(&owner); err != nil || owner != userID {
+			return fmt.Errorf("无权删除该相册")
+		}
+	}
+	_, _ = s.DB().Exec(`UPDATE images SET album_id = 0 WHERE album_id = ?`, id)
+	_, _ = s.DB().Exec(`DELETE FROM album_shares WHERE album_id = ?`, id)
+	_, err := s.DB().Exec(`DELETE FROM albums WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) CreateAlbumShare(albumID, userID int64, passHash string, expiresAt int64) (*model.AlbumShare, error) {
+	code := RandomSlug(10)
+	now := time.Now().Unix()
+	res, err := s.DB().Exec(
+		`INSERT INTO album_shares (album_id, user_id, code, password_hash, expires_at, views, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+		albumID, userID, code, passHash, expiresAt, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &model.AlbumShare{
+		ID: id, AlbumID: albumID, UserID: userID, Code: code, HasPassword: passHash != "", ExpiresAt: expiresAt, Views: 0, CreatedAt: now,
+	}, nil
+}
+
+func (s *Store) ListAlbumShares(userID int64) ([]model.AlbumShare, error) {
+	rows, err := s.DB().Query(
+		`SELECT sh.id, sh.album_id, COALESCE(al.name, ''), sh.user_id, sh.code, sh.password_hash, sh.expires_at, sh.views, sh.created_at
+		 FROM album_shares sh LEFT JOIN albums al ON al.id = sh.album_id
+		 WHERE sh.user_id = ? ORDER BY sh.id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.AlbumShare{}
+	for rows.Next() {
+		var sh model.AlbumShare
+		if err := rows.Scan(&sh.ID, &sh.AlbumID, &sh.AlbumName, &sh.UserID, &sh.Code, &sh.PasswordHash, &sh.ExpiresAt, &sh.Views, &sh.CreatedAt); err != nil {
+			return nil, err
+		}
+		sh.HasPassword = sh.PasswordHash != ""
+		out = append(out, sh)
+	}
+	return out, nil
+}
+
+func (s *Store) GetAlbumShareByCode(code string) (*model.AlbumShare, error) {
+	var sh model.AlbumShare
+	err := s.DB().QueryRow(
+		`SELECT sh.id, sh.album_id, COALESCE(al.name, ''), sh.user_id, sh.code, sh.password_hash, sh.expires_at, sh.views, sh.created_at
+		 FROM album_shares sh LEFT JOIN albums al ON al.id = sh.album_id
+		 WHERE sh.code = ?`, code).
+		Scan(&sh.ID, &sh.AlbumID, &sh.AlbumName, &sh.UserID, &sh.Code, &sh.PasswordHash, &sh.ExpiresAt, &sh.Views, &sh.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	sh.HasPassword = sh.PasswordHash != ""
+	return &sh, nil
+}
+
+func (s *Store) IncrementShareViews(id int64) {
+	_, _ = s.DB().Exec(`UPDATE album_shares SET views = views + 1 WHERE id = ?`, id)
+}
+
+func (s *Store) DeleteAlbumShare(id, userID int64, isAdmin bool) error {
+	if isAdmin {
+		_, err := s.DB().Exec(`DELETE FROM album_shares WHERE id = ?`, id)
+		return err
+	}
+	_, err := s.DB().Exec(`DELETE FROM album_shares WHERE id = ? AND user_id = ?`, id, userID)
+	return err
+}
+
+// Images
+type ImageFilter struct {
+	UserID       int64
+	Scope        string // "mine", "guest", "all", "user"
+	TargetUserID int64
+	AlbumID      int64 // 0=all, -1=uncategorized, >0=specific album
+	StrategyID   int64
+	Visibility   string
+	Keyword      string
+	Page         int
+	PerPage      int
+}
+
+func scanImage(scanner interface{ Scan(dest ...any) error }) (*model.Image, error) {
+	var img model.Image
+	err := scanner.Scan(
+		&img.ID, &img.Key, &img.UserID, &img.AlbumID, &img.StrategyID,
+		&img.OriginName, &img.StoredPath, &img.MimeType, &img.Extension,
+		&img.Width, &img.Height, &img.SizeBytes, &img.OriginSizeBytes,
+		&img.MD5, &img.SHA1, &img.Visibility, &img.UploaderIP, &img.CreatedAt,
+		&img.AlbumName, &img.StrategyName, &img.Username,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &img, nil
+}
+
+const imageSelectBase = `
+SELECT i.id, i.img_key, i.user_id, i.album_id, i.strategy_id,
+       i.origin_name, i.stored_path, i.mime_type, i.extension,
+       i.width, i.height, i.size_bytes, i.origin_size_bytes,
+       i.md5, i.sha1, i.visibility, i.uploader_ip, i.created_at,
+       COALESCE(a.name, ''), COALESCE(st.name, ''), COALESCE(u.username, '游客')
+FROM images i
+LEFT JOIN albums a ON a.id = i.album_id
+LEFT JOIN strategies st ON st.id = i.strategy_id
+LEFT JOIN users u ON u.id = i.user_id
+`
+
+func (s *Store) InsertImage(img *model.Image) error {
+	res, err := s.DB().Exec(
+		`INSERT INTO images (img_key, user_id, album_id, strategy_id, origin_name, stored_path, mime_type, extension, width, height, size_bytes, origin_size_bytes, md5, sha1, visibility, uploader_ip, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		img.Key, img.UserID, img.AlbumID, img.StrategyID, img.OriginName, img.StoredPath,
+		img.MimeType, img.Extension, img.Width, img.Height, img.SizeBytes, img.OriginSizeBytes,
+		img.MD5, img.SHA1, img.Visibility, img.UploaderIP, img.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	img.ID, _ = res.LastInsertId()
+	if img.UserID > 0 {
+		s.AdjustUserUsedBytes(img.UserID, img.SizeBytes)
+	}
+	return nil
+}
+
+func (s *Store) GetImageByKey(key string) (*model.Image, error) {
+	row := s.DB().QueryRow(imageSelectBase+` WHERE i.img_key = ?`, key)
+	return scanImage(row)
+}
+
+func (s *Store) GetImageByStoredPath(relPath string) (*model.Image, error) {
+	row := s.DB().QueryRow(imageSelectBase+` WHERE i.stored_path = ?`, relPath)
+	return scanImage(row)
+}
+
+func (s *Store) ListImages(f ImageFilter) ([]model.Image, int64, error) {
+	if f.Page <= 0 {
+		f.Page = 1
+	}
+	if f.PerPage <= 0 || f.PerPage > 200 {
+		f.PerPage = 40
+	}
+	where := []string{"1=1"}
+	args := []any{}
+	switch f.Scope {
+	case "all":
+		// No user_id filter
+	case "guest":
+		where = append(where, "i.user_id = 0")
+	case "user":
+		where = append(where, "i.user_id = ?")
+		args = append(args, f.TargetUserID)
+	default: // "mine"
+		where = append(where, "i.user_id = ?")
+		args = append(args, f.UserID)
+	}
+	if f.AlbumID == -1 {
+		where = append(where, "i.album_id = 0")
+	} else if f.AlbumID > 0 {
+		where = append(where, "i.album_id = ?")
+		args = append(args, f.AlbumID)
+	}
+	if f.StrategyID > 0 {
+		where = append(where, "i.strategy_id = ?")
+		args = append(args, f.StrategyID)
+	}
+	if f.Visibility != "" {
+		where = append(where, "i.visibility = ?")
+		args = append(args, f.Visibility)
+	}
+	if kw := strings.TrimSpace(f.Keyword); kw != "" {
+		where = append(where, "(i.origin_name LIKE ? OR i.img_key LIKE ? OR i.extension LIKE ? OR i.uploader_ip LIKE ?)")
+		like := "%" + kw + "%"
+		args = append(args, like, like, like, like)
+	}
+
+	whereSQL := " WHERE " + strings.Join(where, " AND ")
+	var total int64
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM images i`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (f.Page - 1) * f.PerPage
+	qArgs := append(append([]any{}, args...), f.PerPage, offset)
+	rows, err := s.DB().Query(imageSelectBase+whereSQL+` ORDER BY i.id DESC LIMIT ? OFFSET ?`, qArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := []model.Image{}
+	for rows.Next() {
+		img, err := scanImage(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, *img)
+	}
+	return out, total, nil
+}
+
+func (s *Store) BatchUpdateImages(keys []string, userID int64, isAdmin bool, setAlbum *int64, setVisibility *string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	ph := make([]string, len(keys))
+	args := []any{}
+	for i, k := range keys {
+		ph[i] = "?"
+		args = append(args, k)
+	}
+	cond := fmt.Sprintf("img_key IN (%s)", strings.Join(ph, ","))
+	if !isAdmin {
+		cond += " AND user_id = ?"
+		args = append(args, userID)
+	}
+
+	if setAlbum != nil {
+		updArgs := append([]any{*setAlbum}, args...)
+		if _, err := s.DB().Exec(`UPDATE images SET album_id = ? WHERE `+cond, updArgs...); err != nil {
+			return err
+		}
+	}
+	if setVisibility != nil && (*setVisibility == "public" || *setVisibility == "private") {
+		updArgs := append([]any{*setVisibility}, args...)
+		if _, err := s.DB().Exec(`UPDATE images SET visibility = ? WHERE `+cond, updArgs...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) PopImagesForDelete(keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(keys))
+	args := []any{}
+	for i, k := range keys {
+		ph[i] = "?"
+		args = append(args, k)
+	}
+	cond := fmt.Sprintf("i.img_key IN (%s)", strings.Join(ph, ","))
+	if !isAdmin {
+		cond += " AND i.user_id = ?"
+		args = append(args, userID)
+	}
+
+	rows, err := s.DB().Query(imageSelectBase+" WHERE "+cond, args...)
+	if err != nil {
+		return nil, err
+	}
+	var targets []model.Image
+	for rows.Next() {
+		img, err := scanImage(rows)
+		if err == nil {
+			targets = append(targets, *img)
+		}
+	}
+	rows.Close()
+
+	for _, img := range targets {
+		_, _ = s.DB().Exec(`DELETE FROM images WHERE id = ?`, img.ID)
+		if img.UserID > 0 {
+			s.AdjustUserUsedBytes(img.UserID, -img.SizeBytes)
+		}
+	}
+	return targets, nil
+}
+
+// PopExpiredGuestImages returns and deletes guest images (user_id = 0) older than cutoffUnix.
+func (s *Store) PopExpiredGuestImages(cutoffUnix int64) ([]model.Image, error) {
+	rows, err := s.DB().Query(imageSelectBase+` WHERE i.user_id = 0 AND i.created_at < ? LIMIT 200`, cutoffUnix)
+	if err != nil {
+		return nil, err
+	}
+	var targets []model.Image
+	for rows.Next() {
+		if img, err := scanImage(rows); err == nil {
+			targets = append(targets, *img)
+		}
+	}
+	rows.Close()
+	for _, img := range targets {
+		_, _ = s.DB().Exec(`DELETE FROM images WHERE id = ?`, img.ID)
+	}
+	return targets, nil
+}
+
+// GuestUploadCountSince counts how many images a guest IP uploaded since cutoffUnix.
+func (s *Store) GuestUploadCountSince(ip string, cutoffUnix int64) int {
+	var cnt int
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = 0 AND uploader_ip = ? AND created_at >= ?`, ip, cutoffUnix).Scan(&cnt)
+	return cnt
+}
+
+// GuestImageCount returns total guest images in the database for admin filter badge.
+func (s *Store) GuestImageCount() int64 {
+	var cnt int64
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = 0`).Scan(&cnt)
+	return cnt
+}
+func (s *Store) CreateAPIToken(userID int64, name string) (string, *model.APIToken, error) {
+	if strings.TrimSpace(name) == "" {
+		name = "默认客户端 Token"
+	}
+	rawSecret := RandomSlug(40)
+	now := time.Now().Unix()
+	tempPrefix := rawSecret[:8]
+	tempHash := HashToken(rawSecret)
+
+	res, err := s.DB().Exec(
+		`INSERT INTO api_tokens (user_id, name, token_prefix, token_hash, last_used_at, created_at) VALUES (?, ?, ?, ?, 0, ?)`,
+		userID, strings.TrimSpace(name), tempPrefix, tempHash, now,
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	id, _ := res.LastInsertId()
+	fullToken := fmt.Sprintf("%d|%s", id, rawSecret)
+	finalHash := HashToken(fullToken)
+	prefix := fmt.Sprintf("%d|%s...", id, rawSecret[:6])
+	_, _ = s.DB().Exec(`UPDATE api_tokens SET token_hash = ?, token_prefix = ? WHERE id = ?`, finalHash, prefix, id)
+
+	return fullToken, &model.APIToken{
+		ID: id, UserID: userID, Name: name, TokenPrefix: prefix, LastUsedAt: 0, CreatedAt: now,
+	}, nil
+}
+
+func (s *Store) AuthAPIToken(rawToken string) (*model.User, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return nil, sql.ErrNoRows
+	}
+	h := HashToken(rawToken)
+	var tokenID, userID int64
+	err := s.DB().QueryRow(`SELECT id, user_id FROM api_tokens WHERE token_hash = ?`, h).Scan(&tokenID, &userID)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.DB().Exec(`UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, time.Now().Unix(), tokenID)
+	u, err := s.GetUserByID(userID)
+	if err != nil {
+		return nil, err
+	}
+	if u.Status != "active" {
+		return nil, fmt.Errorf("账号已停用")
+	}
+	return u, nil
+}
+
+func (s *Store) ListAPITokens(userID int64) ([]model.APIToken, error) {
+	rows, err := s.DB().Query(`SELECT id, user_id, name, token_prefix, last_used_at, created_at FROM api_tokens WHERE user_id = ? ORDER BY id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.APIToken{}
+	for rows.Next() {
+		var t model.APIToken
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.TokenPrefix, &t.LastUsedAt, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func (s *Store) DeleteAPIToken(id, userID int64) error {
+	_, err := s.DB().Exec(`DELETE FROM api_tokens WHERE id = ? AND user_id = ?`, id, userID)
+	return err
+}
+
+// Dashboard Stats
+type StatsSummary struct {
+	UserImages      int64 `json:"user_images"`
+	UserSizeBytes   int64 `json:"user_size_bytes"`
+	UserSavedBytes  int64 `json:"user_saved_bytes"`
+	UserQuotaBytes  int64 `json:"user_quota_bytes"`
+	UserAlbums      int64 `json:"user_albums"`
+	TotalImages     int64 `json:"total_images,omitempty"`
+	TotalSizeBytes  int64 `json:"total_size_bytes,omitempty"`
+	TotalSavedBytes int64 `json:"total_saved_bytes,omitempty"`
+	TotalUsers      int64 `json:"total_users,omitempty"`
+	DBDriver        string `json:"db_driver"`
+}
+
+func (s *Store) GetStats(u *model.User) StatsSummary {
+	st := StatsSummary{
+		UserQuotaBytes: u.QuotaBytes,
+		DBDriver:       s.Driver(),
+	}
+	var origSum int64
+	_ = s.DB().QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(origin_size_bytes), 0) FROM images WHERE user_id = ?`, u.ID).
+		Scan(&st.UserImages, &st.UserSizeBytes, &origSum)
+	if origSum > st.UserSizeBytes {
+		st.UserSavedBytes = origSum - st.UserSizeBytes
+	}
+	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM albums WHERE user_id = ?`, u.ID).Scan(&st.UserAlbums)
+
+	if u.Role == "admin" {
+		var totalOrig int64
+		_ = s.DB().QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(origin_size_bytes), 0) FROM images`).
+			Scan(&st.TotalImages, &st.TotalSizeBytes, &totalOrig)
+		if totalOrig > st.TotalSizeBytes {
+			st.TotalSavedBytes = totalOrig - st.TotalSizeBytes
+		}
+		_ = s.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&st.TotalUsers)
+	}
+	return st
+}

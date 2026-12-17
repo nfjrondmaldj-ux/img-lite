@@ -1,0 +1,1427 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"lsky-lite/internal/db"
+	"lsky-lite/internal/model"
+	"lsky-lite/internal/security"
+	"lsky-lite/internal/storage"
+)
+
+// GET /api/app/bootstrap
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	initOK, err := s.store.IsInitialized()
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cfg := s.store.GetSettings()
+	u := s.currentUser(r)
+
+	var pubStrategies []map[string]any
+	if u != nil || cfg.AllowGuestUpload {
+		isAdmin := u != nil && u.Role == "admin"
+		sts, _ := s.store.ListStrategies(isAdmin)
+		for _, st := range sts {
+			pubStrategies = append(pubStrategies, map[string]any{
+				"id":         st.ID,
+				"name":       st.Name,
+				"driver":     st.Driver,
+				"is_default": st.IsDefault,
+			})
+		}
+	}
+
+	maxMB := cfg.MaxUploadSizeMB
+	if u == nil && cfg.GuestMaxUploadMB > 0 {
+		maxMB = cfg.GuestMaxUploadMB
+	}
+	tgRunning, tgBotName, _ := s.tgBot.Status()
+
+	writeAppOK(w, map[string]any{
+		"initialized":             initOK,
+		"site_name":               cfg.SiteName,
+		"allow_guest_upload":      cfg.AllowGuestUpload,
+		"allow_register":          cfg.AllowRegister,
+		"require_invite":          cfg.RequireInvite,
+		"max_upload_size_mb":      maxMB,
+		"convert_to_webp":         cfg.ConvertToWebP,
+		"watermark_enabled":       cfg.WatermarkEnabled,
+		"can_upload_original":     CanUploadOriginal(u, cfg),
+		"captcha_provider":        cfg.CaptchaProvider,
+		"captcha_on_register":     cfg.CaptchaOnRegister,
+		"captcha_on_guest_upload": cfg.CaptchaOnGuestUpload,
+		"turnstile_site_key":      cfg.TurnstileSiteKey,
+		"email_verify_required":   cfg.EmailVerifyRequired,
+		"tg_bot_enabled":          cfg.TGBotEnabled && tgRunning,
+		"tg_bot_username":         tgBotName,
+		"user":                    u,
+		"strategies":              pubStrategies,
+	})
+}
+
+// GET /api/app/captcha
+func (s *Server) handleGetCaptcha(w http.ResponseWriter, _ *http.Request) {
+	id, svg := s.captcha.GenerateBuiltin()
+	writeAppOK(w, map[string]any{
+		"captcha_id": id,
+		"svg":        svg,
+	})
+}
+
+// POST /api/app/register/send-code
+func (s *Server) handleSendRegisterCode(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.GetSettings()
+	if !cfg.EmailVerifyRequired {
+		writeAppErr(w, http.StatusBadRequest, "当前未启用邮箱验证码功能")
+		return
+	}
+	var req struct {
+		Email          string `json:"email"`
+		CaptchaID      string `json:"captcha_id"`
+		CaptchaCode    string `json:"captcha_code"`
+		TurnstileToken string `json:"turnstile_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	ip := clientIP(r)
+	if isIPBlocked(ip, cfg.BlockedIPs) {
+		writeAppErr(w, http.StatusForbidden, "当前 IP 已被限制操作")
+		return
+	}
+
+	// Always require human verification before sending an email to prevent SMTP mail-bombing!
+	needCap := cfg.CaptchaProvider != "" && cfg.CaptchaProvider != "off"
+	if err := s.verifyCaptchaIfNeeded(r.Context(), cfg, needCap, req.CaptchaID, req.CaptchaCode, req.TurnstileToken, ip); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := security.CheckEmailDomainAllowed(req.Email, cfg.EmailAllowedDomains); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	code, err := s.emailCodes.PrepareCode(req.Email, ip)
+	if err != nil {
+		writeAppErr(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+
+	subject := fmt.Sprintf("【%s】账号注册验证码", cfg.SiteName)
+	body := fmt.Sprintf(
+		`<div style="font-family:sans-serif;max-width:480px;margin:20px auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
+			<h2 style="margin:0 0 12px;color:#1e293b;">%s 注册验证</h2>
+			<p style="color:#475569;font-size:14px;">您的 6 位邮箱验证码为（10 分钟内有效）：</p>
+			<div style="font-size:28px;font-weight:bold;letter-spacing:6px;color:#4f46e5;padding:12px 0;">%s</div>
+			<p style="color:#94a3b8;font-size:12px;margin-top:16px;">如非本人操作，请忽略此邮件。</p>
+		</div>`,
+		html.EscapeString(cfg.SiteName), code,
+	)
+
+	if err := security.SendSMTPMail(cfg, req.Email, subject, body); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, "发送验证码邮件失败: "+err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"sent": true})
+}
+
+// POST /api/app/setup
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	initOK, err := s.store.IsInitialized()
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if initOK {
+		writeAppErr(w, http.StatusForbidden, "系统已完成初始化，禁止重复调用")
+		return
+	}
+
+	var req struct {
+		SiteName string `json:"site_name"`
+		SiteURL  string `json:"site_url"`
+		Username string `json:"username"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	req.Email = strings.TrimSpace(req.Email)
+	if len(req.Username) < 2 || !strings.Contains(req.Email, "@") || len(req.Password) < 6 {
+		writeAppErr(w, http.StatusBadRequest, "请填写有效用户名、邮箱及至少 6 位密码")
+		return
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	u, err := s.store.CreateUser(req.Username, req.Email, string(hash), "admin", 0, true)
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, "创建管理员失败: "+err.Error())
+		return
+	}
+
+	cfg := s.store.GetSettings()
+	if strings.TrimSpace(req.SiteName) != "" {
+		cfg.SiteName = strings.TrimSpace(req.SiteName)
+	}
+	cfg.SiteURL = strings.TrimRight(strings.TrimSpace(req.SiteURL), "/")
+	_ = s.store.SaveSettings(cfg)
+
+	s.setSessionCookie(w, r, u.ID)
+	writeAppOK(w, map[string]any{"user": u})
+}
+
+// POST /api/app/login
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !s.checkLoginRateLimit(ip) {
+		writeAppErr(w, http.StatusTooManyRequests, "密码错误次数过多，请 10 分钟后再试")
+		return
+	}
+	var req struct {
+		Login    string `json:"login"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数解析错误")
+		return
+	}
+	u, err := s.store.GetUserByLogin(req.Login)
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)) != nil {
+		s.recordLoginFailure(ip)
+		writeAppErr(w, http.StatusUnauthorized, "用户名/邮箱或密码错误")
+		return
+	}
+	if u.Status != "active" {
+		writeAppErr(w, http.StatusForbidden, "该账号已被管理员停用")
+		return
+	}
+	s.clearLoginFailures(ip)
+	s.setSessionCookie(w, r, u.ID)
+	writeAppOK(w, map[string]any{"user": u})
+}
+
+// POST /api/app/logout
+func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
+	s.clearSessionCookie(w)
+	writeAppOK(w, map[string]any{})
+}
+
+// POST /api/app/register
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.GetSettings()
+	ip := clientIP(r)
+	if isIPBlocked(ip, cfg.BlockedIPs) {
+		writeAppErr(w, http.StatusForbidden, "当前 IP 已被禁止注册")
+		return
+	}
+
+	var req struct {
+		Username       string `json:"username"`
+		Email          string `json:"email"`
+		Password       string `json:"password"`
+		InviteCode     string `json:"invite_code"`
+		EmailCode      string `json:"email_code"`
+		CaptchaID      string `json:"captcha_id"`
+		CaptchaCode    string `json:"captcha_code"`
+		TurnstileToken string `json:"turnstile_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+
+	req.InviteCode = strings.TrimSpace(req.InviteCode)
+	if !cfg.AllowRegister && req.InviteCode == "" {
+		writeAppErr(w, http.StatusForbidden, "当前未开放自由注册，请使用邀请码注册")
+		return
+	}
+	if cfg.RequireInvite && req.InviteCode == "" {
+		writeAppErr(w, http.StatusBadRequest, "请输入邀请码")
+		return
+	}
+	if len(strings.TrimSpace(req.Username)) < 2 || !strings.Contains(req.Email, "@") || len(req.Password) < 6 {
+		writeAppErr(w, http.StatusBadRequest, "用户名、邮箱格式无效或密码不足 6 位")
+		return
+	}
+
+	if err := security.CheckEmailDomainAllowed(req.Email, cfg.EmailAllowedDomains); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if cfg.EmailVerifyRequired {
+		if !s.emailCodes.VerifyCode(req.Email, req.EmailCode) {
+			writeAppErr(w, http.StatusBadRequest, "邮箱验证码错误或已过期")
+			return
+		}
+	} else {
+		// When email code wasn't used (which already consumed captcha), verify captcha on register submit
+		if err := s.verifyCaptchaIfNeeded(r.Context(), cfg, cfg.CaptchaOnRegister, req.CaptchaID, req.CaptchaCode, req.TurnstileToken, ip); err != nil {
+			writeAppErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	quota := cfg.DefaultQuotaMB * 1024 * 1024
+	if req.InviteCode != "" {
+		q, err := s.store.ConsumeInvite(req.InviteCode)
+		if err != nil {
+			writeAppErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if q > 0 {
+			quota = q
+		}
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	u, err := s.store.CreateUser(req.Username, req.Email, string(hash), "user", quota, false)
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, "注册失败（用户名或邮箱已存在）")
+		return
+	}
+	s.setSessionCookie(w, r, u.ID)
+	writeAppOK(w, map[string]any{"user": u})
+}
+
+// POST /api/app/upload
+func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	cfg := s.store.GetSettings()
+	if u == nil && !cfg.AllowGuestUpload {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	maxMem := (cfg.MaxUploadSizeMB + 8) << 20
+	if err := r.ParseMultipartForm(maxMem); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "上传解析失败: "+err.Error())
+		return
+	}
+
+	if u == nil && cfg.CaptchaOnGuestUpload {
+		if err := s.verifyCaptchaIfNeeded(
+			r.Context(), cfg, true,
+			r.FormValue("captcha_id"), r.FormValue("captcha_code"), r.FormValue("turnstile_token"),
+			clientIP(r),
+		); err != nil {
+			writeAppErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	_, fh, err := r.FormFile("file")
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, "未接收到文件")
+		return
+	}
+
+	stID, _ := strconv.ParseInt(r.FormValue("strategy_id"), 10, 64)
+	alID, _ := strconv.ParseInt(r.FormValue("album_id"), 10, 64)
+	vis := r.FormValue("visibility")
+	if vis != "private" {
+		vis = "public"
+	}
+
+	var webpPtr, wmPtr *bool
+	if v := r.FormValue("convert_webp"); v == "true" || v == "false" {
+		b := v == "true"
+		webpPtr = &b
+	}
+	if v := r.FormValue("watermark"); v == "true" || v == "false" {
+		b := v == "true"
+		wmPtr = &b
+	}
+
+	img, err := s.HandleCoreUpload(r.Context(), r, u, fh, UploadOverrides{
+		StrategyID:  stID,
+		AlbumID:     alID,
+		Visibility:  vis,
+		ConvertWebP: webpPtr,
+		Watermark:   wmPtr,
+	})
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppOK(w, img)
+}
+
+// GET /api/app/stats
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	writeAppOK(w, s.store.GetStats(u))
+}
+
+// GET /api/app/images
+func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	perPage, _ := strconv.Atoi(q.Get("per_page"))
+	alID, _ := strconv.ParseInt(q.Get("album_id"), 10, 64)
+	stID, _ := strconv.ParseInt(q.Get("strategy_id"), 10, 64)
+
+	scope := "mine"
+	var targetUID int64
+	if u.Role == "admin" {
+		switch q.Get("scope") {
+		case "all":
+			scope = "all"
+		case "guest":
+			scope = "guest"
+		case "user":
+			scope = "user"
+			targetUID, _ = strconv.ParseInt(q.Get("user_id"), 10, 64)
+		}
+	}
+
+	imgs, total, err := s.store.ListImages(db.ImageFilter{
+		UserID:       u.ID,
+		Scope:        scope,
+		TargetUserID: targetUID,
+		AlbumID:      alID,
+		StrategyID:   stID,
+		Visibility:   q.Get("visibility"),
+		Keyword:      q.Get("keyword"),
+		Page:         page,
+		PerPage:      perPage,
+	})
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	sts, _ := s.store.ListStrategies(true)
+	stMap := make(map[int64]model.Strategy, len(sts))
+	for _, st := range sts {
+		stMap[st.ID] = st
+	}
+	for i := range imgs {
+		// Hide uploader_ip from non-admin responses for privacy
+		if u.Role != "admin" {
+			imgs[i].UploaderIP = ""
+		}
+		s.PopulateImageLinks(r, &imgs[i], stMap)
+	}
+
+	writeAppOK(w, map[string]any{
+		"items": imgs,
+		"total": total,
+		"page":  page,
+	})
+}
+
+// PATCH /api/app/images/batch
+func (s *Server) handleBatchImages(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		Keys       []string `json:"keys"`
+		AlbumID    *int64   `json:"album_id"`
+		Visibility *string  `json:"visibility"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Keys) == 0 {
+		writeAppErr(w, http.StatusBadRequest, "请选择要操作的图片")
+		return
+	}
+	if req.AlbumID != nil && *req.AlbumID > 0 {
+		al, err := s.store.GetAlbum(*req.AlbumID)
+		if err != nil || (al.UserID != u.ID && u.Role != "admin") {
+			writeAppErr(w, http.StatusForbidden, "目标相册无效")
+			return
+		}
+	}
+	if err := s.store.BatchUpdateImages(req.Keys, u.ID, u.Role == "admin", req.AlbumID, req.Visibility); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"updated": len(req.Keys)})
+}
+
+// POST /api/app/images/delete
+func (s *Server) handleDeleteImages(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		Keys []string `json:"keys"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Keys) == 0 {
+		writeAppErr(w, http.StatusBadRequest, "请选择要删除的图片")
+		return
+	}
+	n, err := s.DeleteImagesAndFiles(r.Context(), req.Keys, u)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"deleted": n})
+}
+
+// Albums CRUD (Admin can inspect another user's albums via ?user_id=...)
+func (s *Server) handleListAlbums(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	targetUID := u.ID
+	if u.Role == "admin" {
+		if qid, err := strconv.ParseInt(r.URL.Query().Get("user_id"), 10, 64); err == nil && qid > 0 {
+			targetUID = qid
+		}
+	}
+	list, err := s.store.ListAlbums(targetUID)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	base := s.baseURL(r)
+	for i := range list {
+		if list[i].CoverKey != "" {
+			list[i].CoverThumb = base + "/t/" + list[i].CoverKey + ".webp"
+		}
+	}
+	writeAppOK(w, list)
+}
+
+func (s *Server) handleCreateAlbum(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeAppErr(w, http.StatusBadRequest, "相册名称不能为空")
+		return
+	}
+	al, err := s.store.CreateAlbum(u.ID, req.Name, req.Description)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, al)
+}
+
+func (s *Server) handleUpdateAlbum(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeAppErr(w, http.StatusBadRequest, "相册名称不能为空")
+		return
+	}
+	if err := s.store.UpdateAlbum(id, u.ID, req.Name, req.Description); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+func (s *Server) handleDeleteAlbum(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.store.DeleteAlbum(id, u.ID, u.Role == "admin"); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+// Album Shares
+func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	list, err := s.store.ListAlbumShares(u.ID)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, list)
+}
+
+func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		AlbumID    int64  `json:"album_id"`
+		Password   string `json:"password"`
+		ExpireDays int    `json:"expire_days"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AlbumID <= 0 {
+		writeAppErr(w, http.StatusBadRequest, "请选择要分享的相册")
+		return
+	}
+	al, err := s.store.GetAlbum(req.AlbumID)
+	if err != nil || (al.UserID != u.ID && u.Role != "admin") {
+		writeAppErr(w, http.StatusForbidden, "无权分享该相册")
+		return
+	}
+	var passHash string
+	if pw := strings.TrimSpace(req.Password); pw != "" {
+		h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+		if err != nil {
+			writeAppErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		passHash = string(h)
+	}
+	var exp int64
+	if req.ExpireDays > 0 {
+		exp = time.Now().Add(time.Duration(req.ExpireDays) * 24 * time.Hour).Unix()
+	}
+	sh, err := s.store.CreateAlbumShare(req.AlbumID, u.ID, passHash, exp)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sh.AlbumName = al.Name
+	writeAppOK(w, sh)
+}
+
+func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.store.DeleteAlbumShare(id, u.ID, u.Role == "admin"); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+// Public Share Gallery View & Password Unlock
+func (s *Server) handlePublicGetShare(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	sh, err := s.store.GetAlbumShareByCode(code)
+	if err != nil {
+		writeAppErr(w, http.StatusNotFound, "该分享链接不存在或已被取消")
+		return
+	}
+	if sh.ExpiresAt > 0 && time.Now().Unix() > sh.ExpiresAt {
+		writeAppErr(w, http.StatusGone, "该分享链接已过期")
+		return
+	}
+	al, err := s.store.GetAlbum(sh.AlbumID)
+	if err != nil {
+		writeAppErr(w, http.StatusNotFound, "相册已被移除")
+		return
+	}
+
+	if sh.HasPassword && !s.isShareUnlocked(r, code, sh.AlbumID) {
+		writeAppOK(w, map[string]any{
+			"locked":     true,
+			"album_name": al.Name,
+			"code":       code,
+		})
+		return
+	}
+
+	if !sh.HasPassword {
+		s.setShareUnlockCookie(w, r, code, sh.AlbumID)
+	}
+	s.store.IncrementShareViews(sh.ID)
+
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page <= 0 {
+		page = 1
+	}
+	imgs, total, err := s.store.ListImages(db.ImageFilter{
+		UserID:  al.UserID,
+		Scope:   "mine",
+		AlbumID: sh.AlbumID,
+		Page:    page,
+		PerPage: 60,
+	})
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sts, _ := s.store.ListStrategies(true)
+	stMap := make(map[int64]model.Strategy, len(sts))
+	for _, st := range sts {
+		stMap[st.ID] = st
+	}
+	for i := range imgs {
+		imgs[i].UploaderIP = ""
+		s.PopulateImageLinks(r, &imgs[i], stMap)
+	}
+
+	writeAppOK(w, map[string]any{
+		"locked":      false,
+		"album_name":  al.Name,
+		"description": al.Description,
+		"total":       total,
+		"items":       imgs,
+	})
+}
+
+func (s *Server) handlePublicUnlockShare(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	sh, err := s.store.GetAlbumShareByCode(code)
+	if err != nil {
+		writeAppErr(w, http.StatusNotFound, "分享链接不存在")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if bcrypt.CompareHashAndPassword([]byte(sh.PasswordHash), []byte(req.Password)) != nil {
+		writeAppErr(w, http.StatusUnauthorized, "访问密码错误")
+		return
+	}
+	s.setShareUnlockCookie(w, r, code, sh.AlbumID)
+	writeAppOK(w, map[string]any{"unlocked": true})
+}
+
+// Telegram Binding Endpoints for Authenticated Users
+func (s *Server) handleCreateTGBindCode(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	running, botName, lastErr := s.tgBot.Status()
+	if !running {
+		msg := "管理员尚未开启 Telegram 机器人"
+		if lastErr != "" {
+			msg += " (" + lastErr + ")"
+		}
+		writeAppErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	code := s.tgBot.CreateBindCode(u.ID)
+	writeAppOK(w, map[string]any{
+		"code":         code,
+		"command":      "/bind " + code,
+		"bot_username": botName,
+		"expires_in":   300,
+	})
+}
+
+func (s *Server) handleUnbindTG(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	if err := s.store.UnbindUserTelegram(u.ID); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"unbound": true})
+}
+
+// API Tokens & ShareX .sxcu Export
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	list, err := s.store.ListAPITokens(u.ID)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, list)
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	rawTok, item, err := s.store.CreateAPIToken(u.ID, req.Name)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	base := s.baseURL(r)
+	sxcu := map[string]any{
+		"Version":         "15.0.0",
+		"Name":            s.store.GetSettings().SiteName,
+		"DestinationType": "ImageUploader",
+		"RequestMethod":   "POST",
+		"RequestURL":      base + "/api/v1/upload",
+		"Headers": map[string]string{
+			"Authorization": "Bearer " + rawTok,
+			"Accept":        "application/json",
+		},
+		"Body":         "MultipartFormData",
+		"FileFormName": "file",
+		"URL":          "{json:data.links.url}",
+		"ThumbnailURL": "{json:data.links.thumbnail_url}",
+		"ErrorMessage": "{json:message}",
+	}
+	writeAppOK(w, map[string]any{
+		"token": rawTok,
+		"item":  item,
+		"sxcu":  sxcu,
+	})
+}
+
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.store.DeleteAPIToken(id, u.ID); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+// User Preferences & Password
+func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		Preferences       model.UserPreferences `json:"preferences"`
+		DefaultStrategyID int64                 `json:"default_strategy_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	if err := s.store.UpdateUserPreferences(u.ID, req.Preferences, req.DefaultStrategyID); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetUserByID(u.ID)
+	writeAppOK(w, updated)
+}
+
+func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var req struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.NewPassword) < 6 {
+		writeAppErr(w, http.StatusBadRequest, "新密码至少需要 6 位")
+		return
+	}
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.OldPassword)) != nil {
+		writeAppErr(w, http.StatusBadRequest, "当前密码不正确")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.UpdateUserPassword(u.ID, string(hash)); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+// ======================== ADMIN ENDPOINTS ========================
+
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *model.User {
+	u := s.currentUser(r)
+	if u == nil {
+		writeAppErr(w, http.StatusUnauthorized, "请先登录")
+		return nil
+	}
+	if u.Role != "admin" {
+		writeAppErr(w, http.StatusForbidden, "需要管理员权限")
+		return nil
+	}
+	return u
+}
+
+// GET /api/app/admin/gallery-users
+func (s *Server) handleAdminGalleryUsers(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	users, _ := s.store.ListUsers()
+	guestCnt := s.store.GuestImageCount()
+	items := make([]map[string]any, 0, len(users))
+	for _, u := range users {
+		items = append(items, map[string]any{
+			"id":          u.ID,
+			"username":    u.Username,
+			"role":        u.Role,
+			"image_count": u.ImageCount,
+		})
+	}
+	writeAppOK(w, map[string]any{
+		"users":       items,
+		"guest_count": guestCnt,
+	})
+}
+
+// POST /api/app/admin/block-ip
+func (s *Server) handleAdminBlockIP(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var req struct {
+		IP string `json:"ip"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	ip := strings.TrimSpace(req.IP)
+	if ip == "" || ip == "telegram" {
+		writeAppErr(w, http.StatusBadRequest, "无效的 IP 地址")
+		return
+	}
+	cfg := s.store.GetSettings()
+	if !isIPBlocked(ip, cfg.BlockedIPs) {
+		if strings.TrimSpace(cfg.BlockedIPs) == "" {
+			cfg.BlockedIPs = ip
+		} else {
+			cfg.BlockedIPs = strings.TrimSpace(cfg.BlockedIPs) + "\n" + ip
+		}
+		if err := s.store.SaveSettings(cfg); err != nil {
+			writeAppErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	writeAppOK(w, map[string]any{"blocked_ip": ip})
+}
+
+func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	_, hasLogoErr := os.Stat(filepath.Join(s.store.DataDir(), "watermark.png"))
+	tgRunning, tgBotName, tgErr := s.tgBot.Status()
+	writeAppOK(w, map[string]any{
+		"settings":           s.store.GetSettings(),
+		"has_watermark_logo": hasLogoErr == nil,
+		"tg_status": map[string]any{
+			"running":      tgRunning,
+			"bot_username": tgBotName,
+			"last_error":   tgErr,
+		},
+	})
+}
+
+func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var cfg model.SystemSettings
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	cfg.SiteURL = strings.TrimRight(strings.TrimSpace(cfg.SiteURL), "/")
+	if err := s.store.SaveSettings(cfg); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.tgBot.SyncConfig(cfg.TGBotEnabled, cfg.TGBotToken)
+	// Give getMe ~400ms so UI gets fresh bot username immediately
+	if cfg.TGBotEnabled && strings.TrimSpace(cfg.TGBotToken) != "" {
+		time.Sleep(450 * time.Millisecond)
+	}
+	tgRunning, tgBotName, tgErr := s.tgBot.Status()
+	writeAppOK(w, map[string]any{
+		"settings": cfg,
+		"tg_status": map[string]any{
+			"running":      tgRunning,
+			"bot_username": tgBotName,
+			"last_error":   tgErr,
+		},
+	})
+}
+
+// POST /api/app/admin/test-smtp
+func (s *Server) handleAdminTestSMTP(w http.ResponseWriter, r *http.Request) {
+	adm := s.requireAdmin(w, r)
+	if adm == nil {
+		return
+	}
+	var req struct {
+		ToEmail  string               `json:"to_email"`
+		Settings model.SystemSettings `json:"settings"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	to := strings.TrimSpace(req.ToEmail)
+	if to == "" {
+		to = adm.Email
+	}
+	if err := security.SendSMTPMail(req.Settings, to, "【"+req.Settings.SiteName+"】SMTP 发信连通性测试", "<p>恭喜！您的 Lsky-Lite 图床 SMTP 邮件服务配置测试成功。</p>"); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"message": "测试邮件已成功发送至 " + to})
+}
+
+// POST /api/app/admin/test-aimod
+func (s *Server) handleAdminTestAIMod(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var cfg model.SystemSettings
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	// Force strict check during manual test so errors are surfaced clearly
+	cfg.AIModFailOpen = false
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			img.Set(x, y, color.NRGBA{R: 120, G: 180, B: 240, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	if err := security.CheckImageSafety(r.Context(), cfg, pngBuf.Bytes(), "image/png"); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "测试未通过: "+err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"message": "AI 多模态内容审核接口连通且响应正常！"})
+}
+
+func (s *Server) handleAdminUploadWatermarkLogo(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	f, _, err := r.FormFile("file")
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, "请上传 PNG 水印图标")
+		return
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 8<<20))
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dst := filepath.Join(s.store.DataDir(), "watermark.png")
+	if err := os.WriteFile(dst, raw, 0644); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"uploaded": true})
+}
+
+// Admin Storage Strategies
+func (s *Server) handleAdminListStrategies(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	list, err := s.store.ListStrategies(true)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, list)
+}
+
+func (s *Server) handleAdminSaveStrategy(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var st model.Strategy
+	if err := json.NewDecoder(r.Body).Decode(&st); err != nil || strings.TrimSpace(st.Name) == "" {
+		writeAppErr(w, http.StatusBadRequest, "请填写策略名称与配置")
+		return
+	}
+	saved, err := s.store.SaveStrategy(st)
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppOK(w, saved)
+}
+
+func (s *Server) handleAdminTestStrategy(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var st model.Strategy
+	if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "配置解析失败")
+		return
+	}
+	drv, err := storage.NewDriver(st, s.store.DataDir())
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := drv.Test(r.Context()); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "连通性读写测试失败: "+err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{"message": "存储读写与删除测试全部通过！"})
+}
+
+func (s *Server) handleAdminDeleteStrategy(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.store.DeleteStrategy(id); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+// Admin Users & Invites
+func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	list, err := s.store.ListUsers()
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, list)
+}
+
+func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var req struct {
+		Username      string `json:"username"`
+		Email         string `json:"email"`
+		Password      string `json:"password"`
+		Role          string `json:"role"`
+		QuotaMB       int64  `json:"quota_mb"`
+		AllowOriginal bool   `json:"allow_original"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Password) < 6 {
+		writeAppErr(w, http.StatusBadRequest, "请填写用户名、邮箱及至少 6 位密码")
+		return
+	}
+	if req.Role != "admin" {
+		req.Role = "user"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	u, err := s.store.CreateUser(req.Username, req.Email, string(hash), req.Role, req.QuotaMB*1024*1024, req.AllowOriginal)
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, "创建用户失败（用户名或邮箱已存在）")
+		return
+	}
+	writeAppOK(w, u)
+}
+
+func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	adm := s.requireAdmin(w, r)
+	if adm == nil {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var req struct {
+		Role          string `json:"role"`
+		Status        string `json:"status"`
+		QuotaMB       int64  `json:"quota_mb"`
+		AllowOriginal bool   `json:"allow_original"`
+		NewPassword   string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if id == adm.ID && (req.Role != "admin" || req.Status != "active") {
+		writeAppErr(w, http.StatusBadRequest, "不能降级或停用当前登录的管理员自身账号")
+		return
+	}
+	if req.Role != "admin" {
+		req.Role = "user"
+	}
+	if req.Status != "disabled" {
+		req.Status = "active"
+	}
+	var newHash string
+	if pw := strings.TrimSpace(req.NewPassword); pw != "" {
+		if len(pw) < 6 {
+			writeAppErr(w, http.StatusBadRequest, "重置密码至少需要 6 位")
+			return
+		}
+		h, _ := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+		newHash = string(h)
+	}
+	if err := s.store.AdminUpdateUser(id, req.Role, req.Status, req.QuotaMB*1024*1024, req.AllowOriginal, newHash); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	adm := s.requireAdmin(w, r)
+	if adm == nil {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if id == adm.ID {
+		writeAppErr(w, http.StatusBadRequest, "不能删除当前登录的管理员自身")
+		return
+	}
+	if err := s.store.DeleteUser(id); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	list, err := s.store.ListInvites()
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, list)
+}
+
+func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request) {
+	adm := s.requireAdmin(w, r)
+	if adm == nil {
+		return
+	}
+	var req struct {
+		QuotaMB    int64 `json:"quota_mb"`
+		MaxUses    int   `json:"max_uses"`
+		ExpireDays int   `json:"expire_days"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if req.QuotaMB <= 0 {
+		req.QuotaMB = 2048
+	}
+	var exp int64
+	if req.ExpireDays > 0 {
+		exp = time.Now().Add(time.Duration(req.ExpireDays) * 24 * time.Hour).Unix()
+	}
+	ic, err := s.store.CreateInvite(req.QuotaMB*1024*1024, req.MaxUses, exp, adm.ID)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, ic)
+}
+
+func (s *Server) handleAdminDeleteInvite(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.store.DeleteInvite(id); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{})
+}
+
+// Admin Database Info, Live MySQL Migration & Snapshot Backup
+func (s *Server) handleAdminDBInfo(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	b := s.store.Boot()
+	writeAppOK(w, map[string]any{
+		"driver":      b.Driver,
+		"sqlite_path": b.SQLitePath,
+		"mysql_host":  b.MySQLHost,
+		"mysql_port":  b.MySQLPort,
+		"mysql_db":    b.MySQLDB,
+		"mysql_user":  b.MySQLUser,
+	})
+}
+
+func (s *Server) handleAdminMigrateMySQL(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var req struct {
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Database string `json:"database"`
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAppErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	counts, err := s.store.MigrateToMySQL(req.Host, req.Port, req.Database, req.User, req.Password)
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppOK(w, map[string]any{
+		"migrated_tables": counts,
+		"driver":          "mysql",
+	})
+}
+
+func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	redactedCfg := s.store.GetSettings()
+	redactedCfg.AIModAPIKey = ""
+	redactedCfg.TurnstileSecretKey = ""
+	redactedCfg.SMTPPass = ""
+	redactedCfg.TGBotToken = ""
+
+	dump := map[string]any{
+		"exported_at": time.Now().Format(time.RFC3339),
+		"driver":      s.store.Driver(),
+		"settings":    redactedCfg,
+	}
+	if users, err := s.store.ListUsers(); err == nil {
+		dump["users"] = users
+	}
+	if sts, err := s.store.ListStrategies(true); err == nil {
+		for i := range sts {
+			sts[i].Config.SecretKey = ""
+			sts[i].Config.SFTPPassword = ""
+			sts[i].Config.SFTPPrivateKey = ""
+			sts[i].Config.WebDAVPassword = ""
+		}
+		dump["strategies"] = sts
+	}
+	if imgs, _, err := s.store.ListImages(db.ImageFilter{Scope: "all", Page: 1, PerPage: 100000}); err == nil {
+		dump["images"] = imgs
+	}
+	if jf, err := zw.Create("metadata_snapshot.json"); err == nil {
+		raw, _ := json.MarshalIndent(dump, "", "  ")
+		_, _ = jf.Write(raw)
+	}
+
+	if s.store.Driver() == "sqlite" {
+		snapPath := filepath.Join(os.TempDir(), fmt.Sprintf("lsky_lite_snap_%d.db", time.Now().UnixNano()))
+		defer os.Remove(snapPath)
+		if _, err := s.store.DB().Exec(fmt.Sprintf("VACUUM INTO '%s'", filepath.ToSlash(snapPath))); err == nil {
+			if rawDB, err := os.ReadFile(snapPath); err == nil {
+				if df, err := zw.Create("lsky-lite.sqlite.db"); err == nil {
+					_, _ = df.Write(rawDB)
+				}
+			}
+		}
+	}
+
+	wmPath := filepath.Join(s.store.DataDir(), "watermark.png")
+	if rawWM, err := os.ReadFile(wmPath); err == nil {
+		if wf, err := zw.Create("watermark.png"); err == nil {
+			_, _ = wf.Write(rawWM)
+		}
+	}
+
+	_ = zw.Close()
+	filename := fmt.Sprintf("lsky-lite-backup-%s.zip", time.Now().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	_, _ = w.Write(buf.Bytes())
+}
