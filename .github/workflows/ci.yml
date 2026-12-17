@@ -12,21 +12,24 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24.24.0'
       - name: Build embedded frontend
         working-directory: web
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run build
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -34,7 +37,23 @@ jobs:
           cache: false
       - name: Test and build Go application
         run: |
-          go mod tidy
+          go mod download
+          go mod verify
+          go mod tidy -diff
           go vet ./...
           go test ./...
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/img-lite" .
+          git diff --exit-code -- go.mod go.sum web/package.json web/package-lock.json
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/img-lite" .
+      - name: Exercise SQLite, authentication, uploads and restart
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends webp
+          python3 tests/smoke.py "$RUNNER_TEMP/img-lite"
+      - name: Check reachable Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Cross-compile other release targets
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/img-lite-arm64" .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/img-lite.exe" .
+      - name: Build Docker image without publishing
+        run: docker build -t img-lite:ci .

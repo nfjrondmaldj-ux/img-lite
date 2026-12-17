@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>超轻量、零历史包袱、专为论坛发帖与多端协同打造的现代化自建图床</strong><br/>
-  <sub>Go 1.23 单体静态编译 · Vue 3 + Tailwind CSS v4 深浅色界面 · SQLite / MySQL 在线热迁 · 原生兼容兰空 Lsky Pro v2 API</sub>
+  <sub>Go 1.27 单体静态编译 · Vue 3 + Tailwind CSS v4 深浅色界面 · SQLite / MySQL 在线热迁 · 原生兼容兰空 Lsky Pro v2 API</sub>
 </p>
 
 ---
@@ -42,7 +42,7 @@
 ```text
 img-lite/
 ├── main.go                     # 程序入口与内嵌前端静态资源挂载 (embed.FS)
-├── Dockerfile                  # 三阶段构建 (Node 22 前端 -> Go 1.23 静态编译 -> Debian Slim + libwebp)
+├── Dockerfile                  # 三阶段构建 (Node 24 前端 -> Go 1.27 静态编译 -> Debian Slim + libwebp)
 ├── docker-compose.yml          # 开箱即用容器编排 (默认监听 127.0.0.1:8089)
 ├── internal/
 │   ├── model/models.go         # 全局领域模型与系统配置项定义
@@ -58,6 +58,28 @@ img-lite/
 ```
 
 ---
+
+## 从源码构建和测试
+
+使用 Docker Compose 部署可跳过本节。手动构建使用 Go 1.27.5 和 Node.js 24.24.0（含 npm）。先构建前端，Go 会把 `web/dist` 嵌入二进制。请保留 `go.mod`、`go.sum` 和 `web/package-lock.json`，不要在日常构建中重新生成它们。
+
+```bash
+(cd web && npm ci && npm run build)
+go mod download
+go mod verify
+go mod tidy -diff
+go vet ./...
+go test ./...
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o img-lite .
+```
+
+在 Linux 上安装 Python 3 和 `cwebp`（Debian/Ubuntu 的 `webp` 包）后，执行 `python3 tests/smoke.py ./img-lite`。测试只监听本机回环地址，在临时目录新建 SQLite 和样例图片，检查登录、Token、两种上传入口、原图、缩略图、访问权限和重启读取。可用 `python3 tests/smoke.py ./old ./img-lite ./old` 检查旧版写入、新版读取、旧版回读。不连接已有数据库或真实图库。
+
+依赖检查：在 `web` 下运行 `npm audit`，在仓库根目录运行 `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...`。更新依赖时一并提交清单和校验文件。CI 只构建和检查；发布由版本标签单独触发。
+
+### v1.0.2 升级说明（开发分支）
+
+本次更新构建工具、图片处理和加密等依赖，未修改业务接口、图片路径或数据库结构。升级前停写，保留旧程序或镜像，备份配置、数据库及实际图库（包括外部存储）。先在副本上验证。回退时停止新实例，换回旧版本；若需恢复数据，先保留升级后新增内容，再使用同一时间点的数据库和图库。
 
 ## 🚀 快速部署（Docker Compose）
 
