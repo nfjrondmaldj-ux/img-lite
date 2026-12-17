@@ -1,6 +1,6 @@
 # 更新日志
 
-## v1.0.2（未发布）
+## v1.0.2（2026-12-18）
 
 - 源码构建、Docker 和 GitHub Actions 统一使用 Go 1.27.5、Node.js 24.24.0（维护期 LTS）。提交 `go.sum` 与 `web/package-lock.json`，前端使用 `npm ci`。日常构建不再自动整理依赖。
 - 升级 `x/crypto`、`x/image`、`pkg/sftp` 和间接依赖 `edwards25519`，保留现有 SQLite、MySQL 驱动。使用 `net.JoinHostPort` 拼接 SMTP 地址，兼容带或不带方括号的 IPv6，解决新版 `go vet` 报错。
