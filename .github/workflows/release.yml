@@ -1,118 +1,158 @@
-name: Auto Build & Release Backup
+name: Tagged release
 
 on:
   push:
-    branches:
-      - main
-  workflow_dispatch:
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build Binaries, Docker Image & Publish Release
+  build:
+    if: github.event.created && !github.event.deleted
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Validate version tag
+        id: version
+        shell: bash
+        run: |
+          num='(0|[1-9][0-9]*)'
+          pattern="^v${num}\\.${num}\\.${num}(-(beta|rc)\\.[1-9][0-9]*)?$"
+          if [[ ! $GITHUB_REF_NAME =~ $pattern ]]; then
+            echo 'Expected vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N' >&2
+            exit 1
+          fi
+          if [[ $GITHUB_REF_NAME == *-* ]]; then
+            echo 'prerelease=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'prerelease=false' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Prepare version metadata
+          persist-credentials: false
+      - name: Verify checked-out commit matches the tag event
         run: |
-          TAG="v1.0.${{ github.run_number }}"
-          BUILD_TIME=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S CST')
-          BUILD_DATE=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
-          SHORT_SHA=$(git rev-parse --short HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          {
-            echo "RELEASE_TAG=${TAG}"
-            echo "BUILD_TIME=${BUILD_TIME}"
-            echo "BUILD_DATE=${BUILD_DATE}"
-            echo "SHORT_SHA=${SHORT_SHA}"
-          } >> "$GITHUB_ENV"
-
-          mkdir -p "${{ runner.temp }}/assets"
-          {
-            echo "### 📦 自动构建与备份说明"
-            echo ""
-            echo "- **版本号**：\`${TAG}\`"
-            echo "- **提交哈希**：\`${SHORT_SHA}\` (${COMMIT_MSG})"
-            echo "- **构建时间**：${BUILD_TIME}"
-            echo ""
-            echo "#### 产物清单"
-            echo "| 文件 | 说明 |"
-            echo "| :--- | :--- |"
-            echo "| \`img-lite-${TAG}-linux-amd64.tar.gz\` | Linux x86_64 单文件可执行版（已内嵌前端静态资源） |"
-            echo "| \`img-lite-${TAG}-linux-arm64.tar.gz\` | Linux ARM64 单文件可执行版（甲骨文 ARM / 树莓派等） |"
-            echo "| \`img-lite-${TAG}-windows-amd64.zip\` | Windows x64 单文件可执行版 |"
-            echo "| \`img-lite-${TAG}-docker-linux-amd64.tar.gz\` | Docker 离线完整镜像备份包（含 \`cwebp\` 与中文字库，小内存 VPS 免编译导入：\`docker load -i img-lite-${TAG}-docker-linux-amd64.tar.gz\`） |"
-            echo "| \`SHA256SUMS.txt\` | 所有打包产物的 SHA-256 校验值 |"
-          } > "${{ runner.temp }}/release-notes.md"
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+          head_sha=$(git rev-parse HEAD)
+          test "$head_sha" = "$GITHUB_SHA"
+      - name: Require stable releases to be on main
+        if: steps.version.outputs.prerelease == 'false'
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-
-      - name: Build frontend SPA (web/dist)
+      - name: Build embedded frontend
         working-directory: web
         run: |
           npm install --no-audit --no-fund
           npm run build
-
-      - name: Setup Go 1.23
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.23'
-
-      - name: Tidy Go dependencies
-        run: go mod tidy
-
-      - name: Cross-compile static binaries & package archives
+          go-version-file: go.mod
+          cache: false
+      - name: Test release source
         run: |
-          STAGE="${{ runner.temp }}/stage"
-          ASSETS="${{ runner.temp }}/assets"
-
-          # 1. Linux amd64
-          mkdir -p "${STAGE}/linux-amd64"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${STAGE}/linux-amd64/img-lite" .
-          cp README.md LICENSE .env.example docker-compose.yml "${STAGE}/linux-amd64/"
-          tar -C "${STAGE}/linux-amd64" -czf "${ASSETS}/img-lite-${RELEASE_TAG}-linux-amd64.tar.gz" .
-
-          # 2. Linux arm64
-          mkdir -p "${STAGE}/linux-arm64"
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "${STAGE}/linux-arm64/img-lite" .
-          cp README.md LICENSE .env.example docker-compose.yml "${STAGE}/linux-arm64/"
-          tar -C "${STAGE}/linux-arm64" -czf "${ASSETS}/img-lite-${RELEASE_TAG}-linux-arm64.tar.gz" .
-
-          # 3. Windows amd64
-          mkdir -p "${STAGE}/windows-amd64"
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${STAGE}/windows-amd64/img-lite.exe" .
-          cp README.md LICENSE .env.example docker-compose.yml "${STAGE}/windows-amd64/"
-          (cd "${STAGE}/windows-amd64" && zip -qr "${ASSETS}/img-lite-${RELEASE_TAG}-windows-amd64.zip" .)
-
-      - name: Build & export offline Docker image archive
+          go mod tidy
+          go vet ./...
+          go test ./...
+      - name: Pin compose release image for offline installs
         run: |
-          ASSETS="${{ runner.temp }}/assets"
-          docker build -t "img-lite:${RELEASE_TAG}" -t "img-lite:latest" .
-          docker save "img-lite:latest" "img-lite:${RELEASE_TAG}" | gzip -9 > "${ASSETS}/img-lite-${RELEASE_TAG}-docker-linux-amd64.tar.gz"
-
-      - name: Generate SHA256 checksums
-        working-directory: ${{ runner.temp }}/assets
-        run: sha256sum * > SHA256SUMS.txt
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          lines = Path('docker-compose.yml').read_text().splitlines()
+          image = next(i for i, line in enumerate(lines) if line.strip().startswith('image:'))
+          lines[image] = '    image: img-lite:' + os.environ['GITHUB_REF_NAME']
+          lines.remove('    build: .')
+          (Path(os.environ['RUNNER_TEMP']) / 'docker-compose.yml').write_text('\n'.join(lines) + '\n')
+          PY
+      - name: Package Linux and Windows binaries
+        shell: bash
+        run: |
+          assets="$RUNNER_TEMP/assets"
+          mkdir -p "$assets"
+          for platform in linux-amd64 linux-arm64 windows-amd64; do
+            stage="$RUNNER_TEMP/stage/$platform"
+            mkdir -p "$stage"
+            cp README.md LICENSE .env.example "$RUNNER_TEMP/docker-compose.yml" "$stage/"
+            name=img-lite
+            if [[ $platform == windows-* ]]; then name=img-lite.exe; fi
+            CGO_ENABLED=0 GOOS="${platform%-*}" GOARCH="${platform#*-}" go build -trimpath -ldflags='-s -w' -o "$stage/$name" .
+            out="$assets/img-lite-$GITHUB_REF_NAME-$platform"
+            if [[ $platform == windows-* ]]; then
+              (cd "$stage" && zip -qr "$out.zip" .)
+            else
+              tar -C "$stage" -czf "$out.tar.gz" .
+            fi
+          done
+      - name: Export versioned Docker image and checksums
+        shell: bash
+        run: |
+          docker build -t "img-lite:$GITHUB_REF_NAME" .
+          cd "$RUNNER_TEMP/assets"
+          docker save "img-lite:$GITHUB_REF_NAME" | gzip -9 > "img-lite-$GITHUB_REF_NAME-docker-linux-amd64.tar.gz"
+          sha256sum img-lite-* > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: ${{ github.sha }}
-          name: "Img-Lite ${{ env.RELEASE_TAG }} (${{ env.BUILD_DATE }} · ${{ env.SHORT_SHA }})"
-          body_path: ${{ runner.temp }}/release-notes.md
-          generate_release_notes: true
-          files: ${{ runner.temp }}/assets/*
+          name: packages
+          path: ${{ runner.temp }}/assets/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: assets
+      - name: Publish verified packages for the existing tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          cd assets
+          sha256sum -c SHA256SUMS.txt
+          files=(SHA256SUMS.txt)
+          for suffix in linux-amd64.tar.gz linux-arm64.tar.gz windows-amd64.zip docker-linux-amd64.tar.gz; do
+            file="img-lite-$GITHUB_REF_NAME-$suffix"
+            test -s "$file"
+            files+=("$file")
+          done
+          flags=()
+          case "$PRERELEASE" in
+            true) flags+=(--prerelease --latest=false) ;;
+            false) ;;
+            *) exit 1 ;;
+          esac
+          # The repository must protect release tags against changes to prevent a check-to-publish race.
+          tag_ref="refs/tags/$GITHUB_REF_NAME"
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "$tag_ref" "$tag_ref^{}")
+          tag_sha=''
+          peeled_sha=''
+          while read -r sha ref; do
+            case "$ref" in
+              "$tag_ref") tag_sha=$sha ;;
+              "$tag_ref^{}") peeled_sha=$sha ;;
+            esac
+          done <<< "$refs"
+          if [[ -z $tag_sha || ${peeled_sha:-$tag_sha} != "$GITHUB_SHA" ]]; then
+            echo 'Release tag is missing or no longer points to the build commit' >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Img-Lite $GITHUB_REF_NAME" --generate-notes \
+            --notes "Docker 离线包仅包含程序镜像 img-lite:$GITHUB_REF_NAME，不包含图库或数据库。" \
+            "${flags[@]}" "${files[@]}"
