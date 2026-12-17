@@ -1,0 +1,118 @@
+name: Auto Build & Release Backup
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Binaries, Docker Image & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare version metadata
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          BUILD_TIME=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S CST')
+          BUILD_DATE=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          {
+            echo "RELEASE_TAG=${TAG}"
+            echo "BUILD_TIME=${BUILD_TIME}"
+            echo "BUILD_DATE=${BUILD_DATE}"
+            echo "SHORT_SHA=${SHORT_SHA}"
+          } >> "$GITHUB_ENV"
+
+          mkdir -p "${{ runner.temp }}/assets"
+          {
+            echo "### 📦 自动构建与备份说明"
+            echo ""
+            echo "- **版本号**：\`${TAG}\`"
+            echo "- **提交哈希**：\`${SHORT_SHA}\` (${COMMIT_MSG})"
+            echo "- **构建时间**：${BUILD_TIME}"
+            echo ""
+            echo "#### 产物清单"
+            echo "| 文件 | 说明 |"
+            echo "| :--- | :--- |"
+            echo "| \`img-lite-${TAG}-linux-amd64.tar.gz\` | Linux x86_64 单文件可执行版（已内嵌前端静态资源） |"
+            echo "| \`img-lite-${TAG}-linux-arm64.tar.gz\` | Linux ARM64 单文件可执行版（甲骨文 ARM / 树莓派等） |"
+            echo "| \`img-lite-${TAG}-windows-amd64.zip\` | Windows x64 单文件可执行版 |"
+            echo "| \`img-lite-${TAG}-docker-linux-amd64.tar.gz\` | Docker 离线完整镜像备份包（含 \`cwebp\` 与中文字库，小内存 VPS 免编译导入：\`docker load -i img-lite-${TAG}-docker-linux-amd64.tar.gz\`） |"
+            echo "| \`SHA256SUMS.txt\` | 所有打包产物的 SHA-256 校验值 |"
+          } > "${{ runner.temp }}/release-notes.md"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build frontend SPA (web/dist)
+        working-directory: web
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Tidy Go dependencies
+        run: go mod tidy
+
+      - name: Cross-compile static binaries & package archives
+        run: |
+          STAGE="${{ runner.temp }}/stage"
+          ASSETS="${{ runner.temp }}/assets"
+
+          # 1. Linux amd64
+          mkdir -p "${STAGE}/linux-amd64"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${STAGE}/linux-amd64/img-lite" .
+          cp README.md LICENSE .env.example docker-compose.yml "${STAGE}/linux-amd64/"
+          tar -C "${STAGE}/linux-amd64" -czf "${ASSETS}/img-lite-${RELEASE_TAG}-linux-amd64.tar.gz" .
+
+          # 2. Linux arm64
+          mkdir -p "${STAGE}/linux-arm64"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "${STAGE}/linux-arm64/img-lite" .
+          cp README.md LICENSE .env.example docker-compose.yml "${STAGE}/linux-arm64/"
+          tar -C "${STAGE}/linux-arm64" -czf "${ASSETS}/img-lite-${RELEASE_TAG}-linux-arm64.tar.gz" .
+
+          # 3. Windows amd64
+          mkdir -p "${STAGE}/windows-amd64"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${STAGE}/windows-amd64/img-lite.exe" .
+          cp README.md LICENSE .env.example docker-compose.yml "${STAGE}/windows-amd64/"
+          (cd "${STAGE}/windows-amd64" && zip -qr "${ASSETS}/img-lite-${RELEASE_TAG}-windows-amd64.zip" .)
+
+      - name: Build & export offline Docker image archive
+        run: |
+          ASSETS="${{ runner.temp }}/assets"
+          docker build -t "img-lite:${RELEASE_TAG}" -t "img-lite:latest" .
+          docker save "img-lite:latest" "img-lite:${RELEASE_TAG}" | gzip -9 > "${ASSETS}/img-lite-${RELEASE_TAG}-docker-linux-amd64.tar.gz"
+
+      - name: Generate SHA256 checksums
+        working-directory: ${{ runner.temp }}/assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: "Img-Lite ${{ env.RELEASE_TAG }} (${{ env.BUILD_DATE }} · ${{ env.SHORT_SHA }})"
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: true
+          files: ${{ runner.temp }}/assets/*
