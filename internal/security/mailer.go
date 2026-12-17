@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -135,7 +136,11 @@ func SendSMTPMail(cfg model.SystemSettings, toEmail, subject, htmlBody string) e
 		return fmt.Errorf("后台尚未配置完整的 SMTP 发信参数")
 	}
 
-	addr := fmt.Sprintf("%s:%d", host, port)
+	// JoinHostPort adds IPv6 brackets; also accept existing bracketed settings.
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && strings.Contains(host, ":") {
+		host = host[1 : len(host)-1]
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	msg := strings.Join([]string{
 		fmt.Sprintf("From: %s <%s>", cfg.SiteName, from),
 		fmt.Sprintf("To: %s", toEmail),
