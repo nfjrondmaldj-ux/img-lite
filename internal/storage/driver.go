@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 type Driver interface {

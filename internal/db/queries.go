@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 func RandomSlug(n int) string {

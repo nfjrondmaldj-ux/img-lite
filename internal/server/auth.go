@@ -19,11 +19,11 @@ import (
 	"sync"
 	"time"
 
-	"lsky-lite/internal/db"
-	"lsky-lite/internal/model"
-	"lsky-lite/internal/security"
-	"lsky-lite/internal/storage"
-	"lsky-lite/internal/tgbot"
+	"img-lite/internal/db"
+	"img-lite/internal/model"
+	"img-lite/internal/security"
+	"img-lite/internal/storage"
+	"img-lite/internal/tgbot"
 )
 
 type Server struct {
@@ -260,7 +260,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, userID
 	token := s.signPayload(fmt.Sprintf("uid:%d:%d", userID, exp))
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
-		Name:     "lskylite_sess",
+		Name:     "imglite_sess",
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
@@ -272,7 +272,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, userID
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     "lskylite_sess",
+		Name:     "imglite_sess",
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
@@ -289,7 +289,7 @@ func (s *Server) currentUser(r *http.Request) *model.User {
 		}
 	}
 
-	c, err := r.Cookie("lskylite_sess")
+	c, err := r.Cookie("imglite_sess")
 	if err != nil || c.Value == "" {
 		return nil
 	}
@@ -318,7 +318,7 @@ func (s *Server) setShareUnlockCookie(w http.ResponseWriter, r *http.Request, co
 	tok := s.signPayload(fmt.Sprintf("share:%s:%d:%d", code, albumID, exp))
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
-		Name:     "lskylite_sh_" + code,
+		Name:     "imglite_sh_" + code,
 		Value:    tok,
 		Path:     "/",
 		HttpOnly: true,
@@ -329,7 +329,7 @@ func (s *Server) setShareUnlockCookie(w http.ResponseWriter, r *http.Request, co
 }
 
 func (s *Server) isShareUnlocked(r *http.Request, code string, albumID int64) bool {
-	c, err := r.Cookie("lskylite_sh_" + code)
+	c, err := r.Cookie("imglite_sh_" + code)
 	if err != nil || c.Value == "" {
 		return false
 	}
@@ -351,7 +351,7 @@ func (s *Server) hasAnyShareUnlockForAlbum(r *http.Request, albumID int64) bool 
 		return false
 	}
 	for _, c := range r.Cookies() {
-		if !strings.HasPrefix(c.Name, "lskylite_sh_") {
+		if !strings.HasPrefix(c.Name, "imglite_sh_") {
 			continue
 		}
 		payload, ok := s.verifyPayload(c.Value)

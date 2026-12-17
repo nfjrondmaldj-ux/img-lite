@@ -1,4 +1,4 @@
-module lsky-lite
+module img-lite
 
 go 1.23
 

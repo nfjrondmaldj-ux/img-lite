@@ -19,10 +19,10 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"lsky-lite/internal/db"
-	"lsky-lite/internal/model"
-	"lsky-lite/internal/security"
-	"lsky-lite/internal/storage"
+	"img-lite/internal/db"
+	"img-lite/internal/model"
+	"img-lite/internal/security"
+	"img-lite/internal/storage"
 )
 
 // GET /api/app/bootstrap
@@ -1037,7 +1037,7 @@ func (s *Server) handleAdminTestSMTP(w http.ResponseWriter, r *http.Request) {
 	if to == "" {
 		to = adm.Email
 	}
-	if err := security.SendSMTPMail(req.Settings, to, "【"+req.Settings.SiteName+"】SMTP 发信连通性测试", "<p>恭喜！您的 Lsky-Lite 图床 SMTP 邮件服务配置测试成功。</p>"); err != nil {
+	if err := security.SendSMTPMail(req.Settings, to, "【"+req.Settings.SiteName+"】SMTP 发信连通性测试", "<p>恭喜！您的 Img-Lite 图床 SMTP 邮件服务配置测试成功。</p>"); err != nil {
 		writeAppErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1401,11 +1401,11 @@ func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.store.Driver() == "sqlite" {
-		snapPath := filepath.Join(os.TempDir(), fmt.Sprintf("lsky_lite_snap_%d.db", time.Now().UnixNano()))
+		snapPath := filepath.Join(os.TempDir(), fmt.Sprintf("img_lite_snap_%d.db", time.Now().UnixNano()))
 		defer os.Remove(snapPath)
 		if _, err := s.store.DB().Exec(fmt.Sprintf("VACUUM INTO '%s'", filepath.ToSlash(snapPath))); err == nil {
 			if rawDB, err := os.ReadFile(snapPath); err == nil {
-				if df, err := zw.Create("lsky-lite.sqlite.db"); err == nil {
+				if df, err := zw.Create("img-lite.sqlite.db"); err == nil {
 					_, _ = df.Write(rawDB)
 				}
 			}
@@ -1420,7 +1420,7 @@ func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = zw.Close()
-	filename := fmt.Sprintf("lsky-lite-backup-%s.zip", time.Now().Format("20060102-150405"))
+	filename := fmt.Sprintf("img-lite-backup-%s.zip", time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	_, _ = w.Write(buf.Bytes())

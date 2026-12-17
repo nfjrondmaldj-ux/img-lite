@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 type emailCodeItem struct {

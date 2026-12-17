@@ -15,7 +15,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "modernc.org/sqlite"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 type Store struct {
@@ -38,7 +38,12 @@ func LoadOrInitBoot(dataDir string) (model.BootConfig, error) {
 				cfg.Driver = "sqlite"
 			}
 			if cfg.SQLitePath == "" {
-				cfg.SQLitePath = filepath.Join(dataDir, "lsky-lite.db")
+				legacyPath := filepath.Join(dataDir, "lsky-lite.db")
+				if _, stErr := os.Stat(legacyPath); stErr == nil {
+					cfg.SQLitePath = legacyPath
+				} else {
+					cfg.SQLitePath = filepath.Join(dataDir, "img-lite.db")
+				}
 			}
 			return cfg, nil
 		}
@@ -47,9 +52,13 @@ func LoadOrInitBoot(dataDir string) (model.BootConfig, error) {
 	if _, err := rand.Read(sec); err != nil {
 		return model.BootConfig{}, err
 	}
+	defaultDB := filepath.Join(dataDir, "img-lite.db")
+	if _, stErr := os.Stat(filepath.Join(dataDir, "lsky-lite.db")); stErr == nil {
+		defaultDB = filepath.Join(dataDir, "lsky-lite.db")
+	}
 	cfg := model.BootConfig{
 		Driver:     "sqlite",
-		SQLitePath: filepath.Join(dataDir, "lsky-lite.db"),
+		SQLitePath: defaultDB,
 		SecretKey:  hex.EncodeToString(sec),
 	}
 	if err := SaveBoot(dataDir, cfg); err != nil {

@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"lsky-lite/internal/db"
-	"lsky-lite/internal/model"
+	"img-lite/internal/db"
+	"img-lite/internal/model"
 )
 
 type UploadHandler func(ctx context.Context, u *model.User, filename string, raw []byte, albumID int64, wantOriginal bool) (*model.Image, error)

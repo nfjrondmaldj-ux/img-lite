@@ -318,7 +318,7 @@ async function removeInvite(id) {
 // Database Migration & Backup
 const dbInfo = ref({ driver: 'sqlite' })
 const migrating = ref(false)
-const mysqlForm = reactive({ host: '127.0.0.1', port: 3306, database: 'lsky_lite', user: 'root', password: '' })
+const mysqlForm = reactive({ host: '127.0.0.1', port: 3306, database: 'img_lite', user: 'root', password: '' })
 
 async function loadDBInfo() {
   try {

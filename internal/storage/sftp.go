@@ -12,7 +12,7 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 type SFTPDriver struct {
@@ -191,7 +191,7 @@ func (d *SFTPDriver) Delete(ctx context.Context, relPath string) error {
 }
 
 func (d *SFTPDriver) Test(ctx context.Context) error {
-	probe := ".lsky_lite_probe"
+	probe := ".img_lite_probe"
 	if err := d.Put(ctx, probe, []byte("ok"), "text/plain"); err != nil {
 		return err
 	}

@@ -13,7 +13,7 @@ COPY go.mod ./
 COPY main.go ./
 COPY internal/ ./internal/
 COPY --from=web-builder /web/dist ./web/dist
-RUN go mod tidy && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/lsky-lite .
+RUN go mod tidy && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/img-lite .
 
 # Stage 3: Minimal Runtime Image (~55MB total, with Google libwebp cwebp + Chinese watermark font)
 FROM debian:trixie-slim
@@ -24,7 +24,7 @@ RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends ca-certificates tzdata webp fonts-wqy-zenhei && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /data
-COPY --from=go-builder /out/lsky-lite /usr/local/bin/lsky-lite
+COPY --from=go-builder /out/img-lite /usr/local/bin/img-lite
 VOLUME ["/data"]
 EXPOSE 80
-ENTRYPOINT ["/usr/local/bin/lsky-lite"]
+ENTRYPOINT ["/usr/local/bin/img-lite"]

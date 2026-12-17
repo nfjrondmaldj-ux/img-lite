@@ -61,7 +61,7 @@ func (d *LocalDriver) Delete(_ context.Context, relPath string) error {
 }
 
 func (d *LocalDriver) Test(ctx context.Context) error {
-	probe := ".lsky_lite_probe"
+	probe := ".img_lite_probe"
 	if err := d.Put(ctx, probe, []byte("ok"), "text/plain"); err != nil {
 		return err
 	}

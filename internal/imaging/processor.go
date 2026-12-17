@@ -441,7 +441,7 @@ func encodeWebP(img *image.NRGBA, quality int) ([]byte, error) {
 		return buf.Bytes(), nil
 	}
 
-	tmpDir, err := os.MkdirTemp("", "lskylite_*")
+	tmpDir, err := os.MkdirTemp("", "imglite_*")
 	if err != nil {
 		return nil, err
 	}

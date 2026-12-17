@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"lsky-lite/internal/model"
-	"lsky-lite/internal/storage"
+	"img-lite/internal/model"
+	"img-lite/internal/storage"
 )
 
 func matchDomainRule(host, rule string) bool {

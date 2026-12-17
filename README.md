@@ -1,4 +1,4 @@
-# Lsky-Lite
+# Img-Lite
 
 <p align="center">
   <strong>超轻量、零历史包袱、专为论坛发帖与多端协同打造的现代化自建图床</strong><br/>
@@ -40,7 +40,7 @@
 ## 🏗️ 系统架构与目录结构
 
 ```text
-lsky-lite/
+img-lite/
 ├── main.go                     # 程序入口与内嵌前端静态资源挂载 (embed.FS)
 ├── Dockerfile                  # 三阶段构建 (Node 22 前端 -> Go 1.23 静态编译 -> Debian Slim + libwebp)
 ├── docker-compose.yml          # 开箱即用容器编排 (默认监听 127.0.0.1:8089)

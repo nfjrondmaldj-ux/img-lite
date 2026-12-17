@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 type S3Driver struct {
@@ -260,7 +260,7 @@ func (d *S3Driver) Delete(ctx context.Context, relPath string) error {
 }
 
 func (d *S3Driver) Test(ctx context.Context) error {
-	probe := ".lsky_lite_probe"
+	probe := ".img_lite_probe"
 	if err := d.Put(ctx, probe, []byte("ok"), "text/plain"); err != nil {
 		return err
 	}

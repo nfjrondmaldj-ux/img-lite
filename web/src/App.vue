@@ -15,7 +15,7 @@ import AdminView from './components/AdminView.vue'
 
 const bootLoading = ref(true)
 const initialized = ref(true)
-const siteName = ref('Lsky-Lite 图床')
+const siteName = ref('Img-Lite 图床')
 const allowGuestUpload = ref(false)
 const allowRegister = ref(false)
 const requireInvite = ref(true)
@@ -35,7 +35,7 @@ const strategies = ref([])
 const stats = ref(null)
 
 const currentTab = ref('upload') // 'upload' | 'gallery' | 'tokens' | 'admin' | 'login'
-const themeMode = ref(localStorage.getItem('lskylite_theme') || 'system')
+const themeMode = ref(localStorage.getItem('imglite_theme') || 'system')
 
 const shareCode = computed(() => {
   const m = window.location.pathname.match(/^\/s\/([a-zA-Z0-9_-]+)/)
@@ -44,7 +44,7 @@ const shareCode = computed(() => {
 
 function applyTheme(mode) {
   themeMode.value = mode
-  localStorage.setItem('lskylite_theme', mode)
+  localStorage.setItem('imglite_theme', mode)
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
   const isDark = mode === 'dark' || (mode === 'system' && prefersDark)
   document.documentElement.classList.toggle('dark', isDark)
@@ -61,7 +61,7 @@ async function loadBootstrap() {
   try {
     const res = await apiFetch('/api/app/bootstrap')
     initialized.value = res.initialized
-    siteName.value = res.site_name || 'Lsky-Lite 图床'
+    siteName.value = res.site_name || 'Img-Lite 图床'
     document.title = siteName.value
     allowGuestUpload.value = res.allow_guest_upload
     allowRegister.value = res.allow_register

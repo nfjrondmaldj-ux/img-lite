@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"lsky-lite/internal/db"
-	"lsky-lite/internal/imaging"
-	"lsky-lite/internal/model"
-	"lsky-lite/internal/security"
-	"lsky-lite/internal/storage"
+	"img-lite/internal/db"
+	"img-lite/internal/imaging"
+	"img-lite/internal/model"
+	"img-lite/internal/security"
+	"img-lite/internal/storage"
 )
 
 var safeNameRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)

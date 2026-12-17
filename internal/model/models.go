@@ -85,7 +85,7 @@ const DefaultAIModPrompt = `你是一个严格的图床内容安全审核员。�
 
 func DefaultSettings() SystemSettings {
 	return SystemSettings{
-		SiteName:             "Lsky-Lite 图床",
+		SiteName:             "Img-Lite 图床",
 		SiteURL:              "",
 		AllowGuestUpload:     false,
 		AllowRegister:        false,

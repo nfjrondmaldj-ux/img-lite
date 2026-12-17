@@ -11,8 +11,8 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"lsky-lite/internal/db"
-	"lsky-lite/internal/model"
+	"img-lite/internal/db"
+	"img-lite/internal/model"
 )
 
 func writeV1OK(w http.ResponseWriter, msg string, data any) {

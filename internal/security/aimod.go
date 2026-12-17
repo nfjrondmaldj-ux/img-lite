@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 func buildChatCompletionsURL(endpoint string) string {

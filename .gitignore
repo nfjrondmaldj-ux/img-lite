@@ -11,8 +11,8 @@ web/node_modules/
 web/dist/
 
 # Go compiled binaries
-lsky-lite
-lsky-lite.exe
+img-lite
+img-lite.exe
 *.out
 *.test
 

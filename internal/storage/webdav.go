@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"lsky-lite/internal/model"
+	"img-lite/internal/model"
 )
 
 type WebDAVDriver struct {
@@ -151,7 +151,7 @@ func (d *WebDAVDriver) Delete(ctx context.Context, relPath string) error {
 }
 
 func (d *WebDAVDriver) Test(ctx context.Context) error {
-	probe := ".lsky_lite_probe"
+	probe := ".img_lite_probe"
 	if err := d.Put(ctx, probe, []byte("ok"), "text/plain"); err != nil {
 		return err
 	}

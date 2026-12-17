@@ -6,7 +6,7 @@ import { apiFetch, notify } from '../api'
 const emit = defineEmits(['completed'])
 const loading = ref(false)
 const form = reactive({
-  site_name: 'Lsky-Lite 图床',
+  site_name: 'Img-Lite 图床',
   site_url: window.location.origin,
   username: 'admin',
   email: '',
@@ -51,7 +51,7 @@ async function submit() {
           <Sparkles class="w-5 h-5" />
         </div>
         <div>
-          <h1 class="text-xl font-bold tracking-tight">初始化 Lsky-Lite 图床</h1>
+          <h1 class="text-xl font-bold tracking-tight">初始化 Img-Lite 图床</h1>
           <p class="text-xs text-slate-500 dark:text-slate-400">一次性安装向导 · 完成后该入口将永久锁定关闭</p>
         </div>
       </div>
