@@ -99,6 +99,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /", s.handleSPA)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/public/shares/") || r.URL.Path == "/api/app/shares" ||
+			strings.HasPrefix(r.URL.Path, "/api/app/shares/") || strings.HasPrefix(r.URL.Path, "/s/") {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept")
@@ -162,7 +166,7 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	if strings.HasPrefix(reqPath, "assets/") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
+	} else if w.Header().Get("Cache-Control") == "" {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	_, _ = io.Copy(w, f)

@@ -497,7 +497,7 @@ func (s *Server) handleBatchImages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.BatchUpdateImages(req.Keys, u.ID, u.Role == "admin", req.AlbumID, req.Visibility); err != nil {
+	if err := s.batchImages(req.Keys, u, req.AlbumID, req.Visibility); err != nil {
 		writeAppErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -675,9 +675,15 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var code string
+	_ = s.store.DB().QueryRow(`SELECT code FROM album_shares WHERE id = ? AND (user_id = ? OR ? = 1)`, id, u.ID, u.Role == "admin").Scan(&code)
 	if err := s.store.DeleteAlbumShare(id, u.ID, u.Role == "admin"); err != nil {
 		writeAppErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if code != "" {
+		base := s.baseURL(nil)
+		s.notePurge("share", []string{base + "/s/" + code, base + "/api/public/shares/" + code})
 	}
 	writeAppOK(w, map[string]any{})
 }

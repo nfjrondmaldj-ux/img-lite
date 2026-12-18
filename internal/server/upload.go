@@ -416,6 +416,7 @@ func (s *Server) DeleteImagesAndFiles(ctx context.Context, keys []string, u *mod
 	if err != nil {
 		return 0, err
 	}
+	s.noteImages("delete", targets)
 	strategies, _ := s.store.ListStrategies(true)
 	stMap := make(map[int64]model.Strategy, len(strategies))
 	for _, st := range strategies {

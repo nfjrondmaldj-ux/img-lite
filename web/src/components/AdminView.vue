@@ -789,7 +789,7 @@ onMounted(() => {
               <span v-if="st.admin_only" class="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 text-[11px]">仅管理员</span>
             </div>
             <p class="text-xs text-slate-500">
-              外链输出：{{ st.url_mode === 'direct' && st.custom_domain ? `外部域名直出 (${st.custom_domain})` : '统一走图床主域名代理输出 + CDN 强缓存' }}
+              外链输出：{{ st.url_mode === 'direct' && st.custom_domain ? `外部域名直出 (${st.custom_domain})` : '图床代理输出（访问时重新验证）' }}
             </p>
           </div>
           <div class="flex items-center gap-1.5">
@@ -924,11 +924,12 @@ onMounted(() => {
             <div>
               <label class="block text-slate-500 mb-1">外链 URL 输出方式</label>
               <select v-model="stForm.url_mode" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
-                <option value="proxy">统一走图床主域名代理输出 + CDN 强缓存（推荐：无需额外配 Web 服务，换源不裂图）</option>
+                <option value="proxy">图床代理输出（推荐：按当前权限重新验证）</option>
                 <option value="direct">拼接自定义外部直链域名（适合已绑定公开域名的 R2 / OSS）</option>
               </select>
             </div>
             <div v-if="stForm.url_mode === 'direct'">
+              <p role="alert" class="mb-2 text-amber-700 dark:text-amber-300">外部直链绕过图床权限。转私有或删除后，旧链接可能仍可访问；请同时收回存储端权限并清理缓存。</p>
               <label class="block text-slate-500 mb-1">外部自定义访问域名</label>
               <input v-model="stForm.custom_domain" placeholder="https://cdn.example.com" class="w-full px-3 py-2 font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
             </div>

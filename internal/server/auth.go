@@ -86,7 +86,7 @@ func New(store *db.Store, webFS fs.FS) *Server {
 			if img.Visibility == "private" {
 				nextVis = "public"
 			}
-			if err := s.store.BatchUpdateImages([]string{key}, u.ID, u.Role == "admin", nil, &nextVis); err != nil {
+			if err := s.batchImages([]string{key}, u, nil, &nextVis); err != nil {
 				return "", err
 			}
 			return nextVis, nil
@@ -121,6 +121,7 @@ func (s *Server) purgeExpiredGuestImages() {
 	if err != nil || len(expired) == 0 {
 		return
 	}
+	s.noteImages("expired", expired)
 	sts, _ := s.store.ListStrategies(true)
 	stMap := make(map[int64]model.Strategy, len(sts))
 	for _, st := range sts {
@@ -329,12 +330,18 @@ func (s *Server) hasAnyShareUnlockForAlbum(r *http.Request, albumID int64) bool 
 			continue
 		}
 		segs := strings.Split(payload, ":")
-		if len(segs) != 4 || segs[0] != "share" {
+		if len(segs) != 4 || segs[0] != "share" || c.Name != "imglite_sh_"+segs[1] {
 			continue
 		}
-		aid, _ := strconv.ParseInt(segs[2], 10, 64)
-		exp, _ := strconv.ParseInt(segs[3], 10, 64)
-		if aid == albumID && time.Now().Unix() <= exp {
+		aid, aidErr := strconv.ParseInt(segs[2], 10, 64)
+		exp, expErr := strconv.ParseInt(segs[3], 10, 64)
+		now := time.Now().Unix()
+		if aidErr != nil || expErr != nil || aid != albumID || now > exp {
+			continue
+		}
+		// A signed cookie can outlive the share that granted access.
+		sh, err := s.store.GetAlbumShareByCode(segs[1])
+		if err == nil && sh.Code == segs[1] && sh.AlbumID == albumID && (sh.ExpiresAt == 0 || now <= sh.ExpiresAt) {
 			return true
 		}
 	}

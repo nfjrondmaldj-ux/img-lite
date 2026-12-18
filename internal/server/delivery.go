@@ -28,11 +28,12 @@ func matchDomainRule(host, rule string) bool {
 	return host == rule || strings.HasSuffix(host, "."+rule)
 }
 
-func (s *Server) checkRefererAllowed(r *http.Request) bool {
+func (s *Server) checkRefererAllowed(w http.ResponseWriter, r *http.Request) bool {
 	cfg := s.store.GetSettings()
 	if cfg.HotlinkMode == "" || cfg.HotlinkMode == "off" {
 		return true
 	}
+	w.Header().Set("Vary", "Referer")
 	ref := strings.TrimSpace(r.Header.Get("Referer"))
 	if ref == "" {
 		return cfg.HotlinkAllowEmpty
@@ -89,7 +90,26 @@ func (s *Server) canViewImage(r *http.Request, img *model.Image) bool {
 	return false
 }
 
+// Only a successful public lookup can override the default no-store policy.
+func writeImageResponse(w http.ResponseWriter, r *http.Request, img *model.Image, etag, mime string, body io.Reader) {
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if img.Visibility == "public" {
+		w.Header().Set("Cache-Control", "public, no-cache, must-revalidate")
+	}
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", mime)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, body)
+	}
+}
+
 func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	rel := strings.TrimPrefix(r.URL.Path, "/i/")
 	cleanRel, err := storage.CleanRelPath(rel)
 	if err != nil {
@@ -104,23 +124,19 @@ func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.canViewImage(r, img) {
-		w.Header().Set("Cache-Control", "private, no-store")
 		http.Error(w, "403 Forbidden (Private Image)", http.StatusForbidden)
 		return
 	}
 
-	if !s.checkRefererAllowed(r) {
-		w.Header().Set("Cache-Control", "private, no-store")
+	if !s.checkRefererAllowed(w, r) {
 		http.Error(w, "403 Hotlink Protected", http.StatusForbidden)
 		return
 	}
 
-	etag := `"` + img.MD5 + `"`
-	if r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
+	s.serveOriginal(w, r, img)
+}
 
+func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, img *model.Image) {
 	st, err := s.store.GetStrategy(img.StrategyID)
 	if err != nil {
 		http.Error(w, "Storage strategy missing", http.StatusNotFound)
@@ -138,25 +154,11 @@ func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rc.Close()
 
-	w.Header().Set("Content-Type", img.MimeType)
-	w.Header().Set("ETag", etag)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if img.Visibility == "private" {
-		w.Header().Set("Cache-Control", "private, no-store")
-	} else {
-		cfg := s.store.GetSettings()
-		if cfg.HotlinkMode != "" && cfg.HotlinkMode != "off" {
-			w.Header().Set("Vary", "Referer")
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-		} else {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		}
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, rc)
+	writeImageResponse(w, r, img, `"`+img.MD5+`"`, img.MimeType, rc)
 }
 
 func (s *Server) handleServeThumbnail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	name := strings.TrimPrefix(r.URL.Path, "/t/")
 	key := strings.TrimSuffix(name, ".webp")
 	if key == "" || strings.ContainsAny(key, "/\\.") {
@@ -169,11 +171,10 @@ func (s *Server) handleServeThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.canViewImage(r, img) {
-		w.Header().Set("Cache-Control", "private, no-store")
 		http.Error(w, "403 Forbidden", http.StatusForbidden)
 		return
 	}
-	if !s.checkRefererAllowed(r) {
+	if !s.checkRefererAllowed(w, r) {
 		http.Error(w, "403 Hotlink Protected", http.StatusForbidden)
 		return
 	}
@@ -182,23 +183,10 @@ func (s *Server) handleServeThumbnail(w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(thumbPath)
 	if err != nil {
 		// Fallback to main image if local thumbnail file was cleared
-		r.URL.Path = "/i/" + img.StoredPath
-		s.handleServeImage(w, r)
+		s.serveOriginal(w, r, img)
 		return
 	}
 	defer f.Close()
 
-	etag := `"th-` + img.MD5 + `"`
-	if r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Content-Type", "image/webp")
-	w.Header().Set("ETag", etag)
-	if img.Visibility == "private" {
-		w.Header().Set("Cache-Control", "private, no-store")
-	} else {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	}
-	_, _ = io.Copy(w, f)
+	writeImageResponse(w, r, img, `"th-`+img.MD5+`"`, "image/webp", f)
 }

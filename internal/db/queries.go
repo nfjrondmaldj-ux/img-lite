@@ -711,7 +711,7 @@ func (s *Store) BatchUpdateImages(keys []string, userID int64, isAdmin bool, set
 	return nil
 }
 
-func (s *Store) PopImagesForDelete(keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
+func (s *Store) ImagesForMutation(keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -734,12 +734,21 @@ func (s *Store) PopImagesForDelete(keys []string, userID int64, isAdmin bool) ([
 	var targets []model.Image
 	for rows.Next() {
 		img, err := scanImage(rows)
-		if err == nil {
-			targets = append(targets, *img)
+		if err != nil {
+			rows.Close()
+			return nil, err
 		}
+		targets = append(targets, *img)
 	}
 	rows.Close()
+	return targets, rows.Err()
+}
 
+func (s *Store) PopImagesForDelete(keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
+	targets, err := s.ImagesForMutation(keys, userID, isAdmin)
+	if err != nil {
+		return nil, err
+	}
 	for _, img := range targets {
 		_, _ = s.DB().Exec(`DELETE FROM images WHERE id = ?`, img.ID)
 		if img.UserID > 0 {
