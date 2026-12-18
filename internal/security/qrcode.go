@@ -1,15 +1,11 @@
 package security
 
 import (
-	"bytes"
+	"errors"
 	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"math"
 
 	xdraw "golang.org/x/image/draw"
-	_ "golang.org/x/image/webp"
 )
 
 type finderCenter struct {
@@ -17,6 +13,26 @@ type finderCenter struct {
 	y     float64
 	mSize float64
 	hits  int
+}
+
+var ErrQRBudget = errors.New("二维码检测计算量过高")
+
+// ScanQRCode accepts only an already-preflighted image.
+func ScanQRCode(img image.Image) (bool, error) {
+	return scanQRCode(img, 20_000_000)
+}
+
+type qrWork struct {
+	remaining  int
+	candidates int
+}
+
+func (b *qrWork) spend(n int) bool {
+	if n > b.remaining {
+		return false
+	}
+	b.remaining -= n
+	return true
 }
 
 func ratio11311(r [5]int) (float64, bool) {
@@ -171,10 +187,11 @@ func crossCheckDiagonal(bin []bool, w, h, cx, cy, maxCount int, refUnit float64)
 	return ratio >= 0.6 && ratio <= 1.9
 }
 
-func detectFinderTriad(bin []bool, w, h int) bool {
+func detectFinderTriad(bin []bool, w, h int, budget *qrWork) (bool, error) {
+	const maxCenters = 96
 	var centers []finderCenter
 
-	mergeCandidate := func(cx, cy, unit float64) {
+	mergeCandidate := func(cx, cy, unit float64) bool {
 		rad := unit * 3.5
 		for i := range centers {
 			dx := centers[i].x - cx
@@ -185,12 +202,35 @@ func detectFinderTriad(bin []bool, w, h int) bool {
 				centers[i].y = (centers[i].y*n + cy) / (n + 1)
 				centers[i].mSize = (centers[i].mSize*n + unit) / (n + 1)
 				centers[i].hits++
-				return
+				return true
 			}
 		}
-		if len(centers) < 120 {
-			centers = append(centers, finderCenter{x: cx, y: cy, mSize: unit, hits: 1})
+		if len(centers) == maxCenters {
+			return false
 		}
+		centers = append(centers, finderCenter{x: cx, y: cy, mSize: unit, hits: 1})
+		return true
+	}
+	checkCandidate := func(runs [5]int, x, y int) bool {
+		hUnit, ok := ratio11311(runs)
+		if !ok {
+			return true
+		}
+		// Each cross-check can visit a full column/diagonal; reserve their
+		// worst-case work plus the scan of existing centers before running.
+		if budget.candidates == 0 || !budget.spend(2*h+maxCenters+16) {
+			return false
+		}
+		budget.candidates--
+		total := runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
+		cx := float64(x) - float64(total)/2.0
+		maxCnt := runs[2]*2 + 4
+		if cy, avgU, ok := crossCheckVertical(bin, w, h, int(cx), y, maxCnt, hUnit); ok {
+			if crossCheckDiagonal(bin, w, h, int(cx), int(cy), maxCnt*2, avgU) {
+				return mergeCandidate(cx, cy, avgU)
+			}
+		}
+		return true
 	}
 
 	for y := 0; y < h; y++ {
@@ -212,15 +252,8 @@ func detectFinderTriad(bin []bool, w, h int) bool {
 					state++
 					runs[state]++
 				} else if state == 4 {
-					if hUnit, ok := ratio11311(runs); ok {
-						total := runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
-						cx := float64(x) - float64(total)/2.0
-						maxCnt := runs[2]*2 + 4
-						if cy, avgU, vok := crossCheckVertical(bin, w, h, int(cx), y, maxCnt, hUnit); vok {
-							if crossCheckDiagonal(bin, w, h, int(cx), int(cy), maxCnt*2, avgU) {
-								mergeCandidate(cx, cy, avgU)
-							}
-						}
+					if !checkCandidate(runs, x, y) {
+						return false, ErrQRBudget
 					}
 					// Shift window by 2 runs
 					runs[0] = runs[2]
@@ -234,22 +267,13 @@ func detectFinderTriad(bin []bool, w, h int) bool {
 				}
 			}
 		}
-		if state == 4 {
-			if hUnit, ok := ratio11311(runs); ok {
-				total := runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
-				cx := float64(w) - float64(total)/2.0
-				maxCnt := runs[2]*2 + 4
-				if cy, avgU, vok := crossCheckVertical(bin, w, h, int(cx), y, maxCnt, hUnit); vok {
-					if crossCheckDiagonal(bin, w, h, int(cx), int(cy), maxCnt*2, avgU) {
-						mergeCandidate(cx, cy, avgU)
-					}
-				}
-			}
+		if state == 4 && !checkCandidate(runs, w, y) {
+			return false, ErrQRBudget
 		}
 	}
 
 	if len(centers) < 3 {
-		return false
+		return false, nil
 	}
 
 	// Verify ISO/IEC 18004 L-shaped right-angle isosceles triad among candidate finder centers
@@ -257,6 +281,9 @@ func detectFinderTriad(bin []bool, w, h int) bool {
 	for i := 0; i < n; i++ {
 		a := centers[i]
 		for j := 0; j < n; j++ {
+			if !budget.spend(1) {
+				return false, ErrQRBudget
+			}
 			if j == i {
 				continue
 			}
@@ -272,6 +299,9 @@ func detectFinderTriad(bin []bool, w, h int) bool {
 				continue
 			}
 			for k := j + 1; k < n; k++ {
+				if !budget.spend(1) {
+					return false, ErrQRBudget
+				}
 				if k == i {
 					continue
 				}
@@ -286,12 +316,12 @@ func detectFinderTriad(bin []bool, w, h int) bool {
 				}
 				cosAngle := math.Abs(v1x*v2x+v1y*v2y) / (d1 * d2)
 				if cosAngle < 0.22 {
-					return true
+					return true, nil
 				}
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 func buildAdaptiveBinary(img image.Image) (binNormal []bool, binInverted []bool, w int, h int) {
@@ -353,21 +383,16 @@ func buildAdaptiveBinary(img image.Image) (binNormal []bool, binInverted []bool,
 	return binNormal, binInverted, w, h
 }
 
-// ContainsQRCode detects QR codes (including small corner spam/ad QR overlays and dark-mode inverted QR stickers)
-// in pure Go with zero external model dependencies.
-func ContainsQRCode(raw []byte) bool {
-	img, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return false
-	}
+func scanQRCode(img image.Image, work int) (bool, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w < 21 || h < 21 {
-		return false
+		return false, nil
 	}
 
 	scanTarget := img
-	// Cap at 1600px so even a 90px corner QR sticker on a 4K image stays >= 36px (>= 1.7px/module) while running in <12ms
+	budget := qrWork{remaining: work, candidates: 16_000}
+	// Bound resize and the number of pixels visited by the binary scans.
 	if w > 1600 || h > 1600 {
 		nw, nh := 1600, h*1600/w
 		if h > w {
@@ -380,14 +405,21 @@ func ContainsQRCode(raw []byte) bool {
 		if nh < 1 {
 			nh = 1
 		}
+		if !budget.spend(nw * nh) {
+			return false, ErrQRBudget
+		}
 		dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
 		xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
 		scanTarget = dst
 	}
 
-	norm, inv, sw, sh := buildAdaptiveBinary(scanTarget)
-	if detectFinderTriad(norm, sw, sh) {
-		return true
+	if !budget.spend(4 * scanTarget.Bounds().Dx() * scanTarget.Bounds().Dy()) {
+		return false, ErrQRBudget
 	}
-	return detectFinderTriad(inv, sw, sh)
+	norm, inv, sw, sh := buildAdaptiveBinary(scanTarget)
+	found, err := detectFinderTriad(norm, sw, sh, &budget)
+	if found || err != nil {
+		return found, err
+	}
+	return detectFinderTriad(inv, sw, sh, &budget)
 }

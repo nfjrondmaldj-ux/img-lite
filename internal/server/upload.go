@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"image"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -20,6 +22,18 @@ import (
 )
 
 var safeNameRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+func imageUploadStatus(err error) int {
+	var bodyLimit *http.MaxBytesError
+	switch {
+	case errors.Is(err, imaging.ErrImageLimit), errors.Is(err, multipart.ErrMessageTooLarge), errors.As(err, &bodyLimit):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, errImageBusy), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusBadRequest
+	}
+}
 
 type UploadOverrides struct {
 	StrategyID  int64
@@ -119,36 +133,57 @@ func (s *Server) PopulateImageLinks(r *http.Request, img *model.Image, strategyM
 	s.PopulateImageLinksWithBase(s.baseURL(r), img, strategyMap)
 }
 
-func (s *Server) HandleCoreUpload(ctx context.Context, r *http.Request, u *model.User, fh *multipart.FileHeader, ov UploadOverrides) (*model.Image, error) {
+func (s *Server) checkGuestLimit(ip string, cfg model.SystemSettings) error {
+	nowUnix := time.Now().Unix()
+	if cfg.GuestPerMinLimit > 0 && s.store.GuestUploadCountSince(ip, nowUnix-60) >= cfg.GuestPerMinLimit {
+		return fmt.Errorf("游客上传频率过快（每分钟最多 %d 张），请稍后再试", cfg.GuestPerMinLimit)
+	}
+	if cfg.GuestPerDayLimit > 0 && s.store.GuestUploadCountSince(ip, nowUnix-86400) >= cfg.GuestPerDayLimit {
+		return fmt.Errorf("您今日的游客上传额度已用完（每日最多 %d 张）", cfg.GuestPerDayLimit)
+	}
+	return nil
+}
+
+func (s *Server) commitUpload(ctx context.Context, img *model.Image) error {
+	if img.UserID == 0 {
+		// Recheck and insert under one short per-instance lock; never hold it across storage I/O.
+		gate := s.imageGate()
+		gate.guestCommit.Lock()
+		defer gate.guestCommit.Unlock()
+		cfg := s.store.GetSettings()
+		if !cfg.AllowGuestUpload {
+			return fmt.Errorf("未开启游客上传，请先登录")
+		}
+		if err := s.checkGuestLimit(img.UploaderIP, cfg); err != nil {
+			return err
+		}
+		img.CreatedAt = time.Now().Unix()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.store.InsertImageContext(ctx, img)
+}
+
+func (s *Server) handleCoreUpload(ctx context.Context, r *http.Request, u *model.User, fh *multipart.FileHeader, ov UploadOverrides) (*model.Image, error) {
 	cfg := s.store.GetSettings()
 	ip := clientIP(r)
 	if (u == nil || u.Role != "admin") && isIPBlocked(ip, cfg.BlockedIPs) {
 		return nil, fmt.Errorf("当前 IP 已被管理员限制上传")
 	}
 
-	maxMB := cfg.MaxUploadSizeMB
 	if u == nil {
 		if !cfg.AllowGuestUpload {
 			return nil, fmt.Errorf("未开启游客上传，请先登录")
 		}
-		if cfg.GuestMaxUploadMB > 0 {
-			maxMB = cfg.GuestMaxUploadMB
-		}
-		nowUnix := time.Now().Unix()
-		if cfg.GuestPerMinLimit > 0 && s.store.GuestUploadCountSince(ip, nowUnix-60) >= cfg.GuestPerMinLimit {
-			return nil, fmt.Errorf("游客上传频率过快（每分钟最多 %d 张），请稍后再试", cfg.GuestPerMinLimit)
-		}
-		if cfg.GuestPerDayLimit > 0 && s.store.GuestUploadCountSince(ip, nowUnix-86400) >= cfg.GuestPerDayLimit {
-			return nil, fmt.Errorf("您今日的游客上传额度已用完（每日最多 %d 张）", cfg.GuestPerDayLimit)
+		if err := s.checkGuestLimit(ip, cfg); err != nil {
+			return nil, err
 		}
 	}
 
-	if maxMB <= 0 {
-		maxMB = 100
-	}
-	maxBytes := maxMB * 1024 * 1024
+	maxBytes := uploadByteLimit(cfg, u)
 	if fh.Size > maxBytes {
-		return nil, fmt.Errorf("图片体积超过上限 (%d MB)", maxMB)
+		return nil, fmt.Errorf("%w：文件不得超过 %d MiB", imaging.ErrImageLimit, maxBytes>>20)
 	}
 
 	f, err := fh.Open()
@@ -157,31 +192,51 @@ func (s *Server) HandleCoreUpload(ctx context.Context, r *http.Request, u *model
 	}
 	defer f.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1024))
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("图片体积超过上限 (%d MB)", maxMB)
+		return nil, fmt.Errorf("%w：文件不得超过 %d MiB", imaging.ErrImageLimit, maxBytes>>20)
 	}
 
 	return s.HandleBytesUpload(ctx, s.baseURL(r), ip, u, fh.Filename, raw, ov)
 }
 
 func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP string, u *model.User, filename string, raw []byte, ov UploadOverrides) (*model.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg := s.store.GetSettings()
 	if u == nil && !cfg.AllowGuestUpload {
 		return nil, fmt.Errorf("未开启游客上传，请先登录")
 	}
-
-	if u != nil && u.QuotaBytes > 0 && u.UsedBytes+int64(len(raw)) > u.QuotaBytes {
-		return nil, fmt.Errorf("您的存储配额已满，请清理旧图或联系管理员扩容")
+	if maxBytes := uploadByteLimit(cfg, u); int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%w：文件不得超过 %d MiB", imaging.ErrImageLimit, maxBytes>>20)
 	}
 
-	// 1. Local Zero-Memory QR Code Spam Blocker
+	if u != nil {
+		current, err := s.store.GetUserByID(u.ID)
+		if err != nil {
+			return nil, err
+		}
+		u = current
+		if u.QuotaBytes > 0 && int64(len(raw)) > u.QuotaBytes-u.UsedBytes {
+			return nil, fmt.Errorf("您的存储配额已满，请清理旧图或联系管理员扩容")
+		}
+	}
+
+	var inspect func(image.Image) error
 	if shouldModerate(cfg.BlockQRCodeScope, u) {
-		if security.ContainsQRCode(raw) {
-			return nil, fmt.Errorf("检测到图片包含二维码，当前禁止上传带二维码的图片")
+		inspect = func(decoded image.Image) error {
+			found, err := security.ScanQRCode(decoded)
+			if err != nil {
+				return fmt.Errorf("%w：%w", imaging.ErrImageLimit, err)
+			}
+			if found {
+				return fmt.Errorf("检测到图片包含二维码，当前禁止上传带二维码的图片")
+			}
+			return nil
 		}
 	}
 
@@ -242,10 +297,23 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 		},
 	}
 
-	proc, err := imaging.ProcessImage(raw, procOpts)
+	proc, err := func() (*imaging.ProcessedResult, error) {
+		release, err := s.admitImage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return imaging.ProcessImageContext(ctx, raw, procOpts, inspect)
+	}()
 	if err != nil {
 		return nil, err
 	}
+	release, err := tryImageIO(ctx, s.imageGate().storing)
+	if err != nil {
+		return nil, err
+	}
+
+	defer release()
 
 	// 2. Cloud Multimodal AI NSFW & Overlay-Ad Moderation (uses compact 440px WebP thumbnail!)
 	if shouldModerate(cfg.AIModScope, u) {
@@ -258,11 +326,20 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 		}
 	}
 
-	if u != nil && u.QuotaBytes > 0 && u.UsedBytes+int64(len(proc.Data)) > u.QuotaBytes {
-		return nil, fmt.Errorf("您的存储配额不足")
+	if u != nil {
+		current, err := s.store.GetUserByID(u.ID)
+		if err != nil {
+			return nil, err
+		}
+		if current.QuotaBytes > 0 && int64(max(len(proc.Data), len(raw))) > current.QuotaBytes-current.UsedBytes {
+			return nil, fmt.Errorf("您的存储配额不足")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	slug := db.RandomSlug(10)
+	slug := db.RandomSlug(26)
 	now := time.Now()
 	originBase := strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))
 	relPath := expandPathTemplate(cfg.PathTemplate, now, slug, proc.MD5, originBase, proc.Extension)
@@ -271,6 +348,12 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 		cleanRel = fmt.Sprintf("%s/%s.%s", now.Format("2006/01/02"), slug, proc.Extension)
 	}
 
+	// Never let a constant template, original name or content hash select a
+	// shared object: rollback is allowed to remove only this upload's bytes.
+	if !strings.Contains(filepath.Base(cleanRel), slug) {
+		suffix := filepath.Ext(cleanRel)
+		cleanRel = strings.TrimSuffix(cleanRel, suffix) + "-" + slug + suffix
+	}
 	drv, err := storage.NewDriver(*st, s.store.DataDir())
 	if err != nil {
 		return nil, err
@@ -313,8 +396,13 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 		CreatedAt:       now.Unix(),
 	}
 
-	if err := s.store.InsertImage(img); err != nil {
-		_ = drv.Delete(ctx, cleanRel)
+	if err := s.commitUpload(ctx, img); err != nil {
+		if errors.Is(err, db.ErrImageCommitUnknown) {
+			return nil, err
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = drv.Delete(cleanup, cleanRel)
 		_ = os.Remove(filepath.Join(thumbsDir, slug+".webp"))
 		return nil, fmt.Errorf("保存图片元数据失败: %w", err)
 	}

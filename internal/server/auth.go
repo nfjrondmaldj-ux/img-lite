@@ -34,6 +34,8 @@ type Server struct {
 	tgBot      *tgbot.Manager
 	rateMu     sync.Mutex
 	loginFail  map[string][]int64
+	uploadOnce sync.Once
+	uploadGate *imageAdmission
 }
 
 func New(store *db.Store, webFS fs.FS) *Server {

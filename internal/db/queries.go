@@ -1,11 +1,13 @@
 package db
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -544,8 +546,38 @@ LEFT JOIN strategies st ON st.id = i.strategy_id
 LEFT JOIN users u ON u.id = i.user_id
 `
 
+// ErrImageCommitUnknown means the driver could not confirm the commit.
+// Retain the objects for reconciliation rather than deleting a potentially live image.
+var ErrImageCommitUnknown = errors.New("无法确认图片是否已保存，请检查图库后再试")
+
 func (s *Store) InsertImage(img *model.Image) error {
-	res, err := s.DB().Exec(
+	return s.InsertImageContext(context.Background(), img)
+}
+
+func (s *Store) InsertImageContext(ctx context.Context, img *model.Image) error {
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Charge only the stored bytes, but enforce both original and output limits
+	// against the current balance. Roll back the debit if the insert fails.
+	if img.UserID > 0 {
+		result, err := tx.ExecContext(ctx, `UPDATE users SET used_bytes = used_bytes + ?
+			WHERE id = ? AND (quota_bytes <= 0 OR quota_bytes - used_bytes >= ?)`,
+			img.SizeBytes, img.UserID, max(img.OriginSizeBytes, img.SizeBytes))
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("您的存储配额不足或用户不存在")
+		}
+	}
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO images (img_key, user_id, album_id, strategy_id, origin_name, stored_path, mime_type, extension, width, height, size_bytes, origin_size_bytes, md5, sha1, visibility, uploader_ip, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		img.Key, img.UserID, img.AlbumID, img.StrategyID, img.OriginName, img.StoredPath,
@@ -555,10 +587,20 @@ func (s *Store) InsertImage(img *model.Image) error {
 	if err != nil {
 		return err
 	}
-	img.ID, _ = res.LastInsertId()
-	if img.UserID > 0 {
-		s.AdjustUserUsedBytes(img.UserID, img.SizeBytes)
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		if ctx.Err() != nil && (errors.Is(err, sql.ErrTxDone) || errors.Is(err, ctx.Err())) {
+			return ctx.Err()
+		}
+		return ErrImageCommitUnknown
+	}
+	img.ID = id
 	return nil
 }
 
@@ -812,15 +854,15 @@ func (s *Store) DeleteAPIToken(id, userID int64) error {
 
 // Dashboard Stats
 type StatsSummary struct {
-	UserImages      int64 `json:"user_images"`
-	UserSizeBytes   int64 `json:"user_size_bytes"`
-	UserSavedBytes  int64 `json:"user_saved_bytes"`
-	UserQuotaBytes  int64 `json:"user_quota_bytes"`
-	UserAlbums      int64 `json:"user_albums"`
-	TotalImages     int64 `json:"total_images,omitempty"`
-	TotalSizeBytes  int64 `json:"total_size_bytes,omitempty"`
-	TotalSavedBytes int64 `json:"total_saved_bytes,omitempty"`
-	TotalUsers      int64 `json:"total_users,omitempty"`
+	UserImages      int64  `json:"user_images"`
+	UserSizeBytes   int64  `json:"user_size_bytes"`
+	UserSavedBytes  int64  `json:"user_saved_bytes"`
+	UserQuotaBytes  int64  `json:"user_quota_bytes"`
+	UserAlbums      int64  `json:"user_albums"`
+	TotalImages     int64  `json:"total_images,omitempty"`
+	TotalSizeBytes  int64  `json:"total_size_bytes,omitempty"`
+	TotalSavedBytes int64  `json:"total_saved_bytes,omitempty"`
+	TotalUsers      int64  `json:"total_users,omitempty"`
 	DBDriver        string `json:"db_driver"`
 }
 

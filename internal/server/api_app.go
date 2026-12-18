@@ -20,6 +20,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"img-lite/internal/db"
+	"img-lite/internal/imaging"
 	"img-lite/internal/model"
 	"img-lite/internal/security"
 	"img-lite/internal/storage"
@@ -324,11 +325,17 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	maxMem := (cfg.MaxUploadSizeMB + 8) << 20
-	if err := r.ParseMultipartForm(maxMem); err != nil {
-		writeAppErr(w, http.StatusBadRequest, "上传解析失败: "+err.Error())
+	release, err := tryImageIO(r.Context(), s.imageGate().receiving)
+	if err != nil {
+		writeAppErr(w, imageUploadStatus(err), err.Error())
 		return
 	}
+	defer release()
+	if err := parseImageForm(w, r, uploadByteLimit(cfg, u)); err != nil {
+		writeAppErr(w, imageUploadStatus(err), "上传表单无效或文件过大")
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
 
 	if u == nil && cfg.CaptchaOnGuestUpload {
 		if err := s.verifyCaptchaIfNeeded(
@@ -341,8 +348,8 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_, fh, err := r.FormFile("file")
-	if err != nil {
+	fh := firstImageFile(r)
+	if fh == nil {
 		writeAppErr(w, http.StatusBadRequest, "未接收到文件")
 		return
 	}
@@ -364,7 +371,7 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		wmPtr = &b
 	}
 
-	img, err := s.HandleCoreUpload(r.Context(), r, u, fh, UploadOverrides{
+	img, err := s.handleCoreUpload(r.Context(), r, u, fh, UploadOverrides{
 		StrategyID:  stID,
 		AlbumID:     alID,
 		Visibility:  vis,
@@ -372,7 +379,7 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		Watermark:   wmPtr,
 	})
 	if err != nil {
-		writeAppErr(w, http.StatusBadRequest, err.Error())
+		writeAppErr(w, imageUploadStatus(err), err.Error())
 		return
 	}
 	writeAppOK(w, img)
@@ -1075,27 +1082,66 @@ func (s *Server) handleAdminUploadWatermarkLogo(w http.ResponseWriter, r *http.R
 	if s.requireAdmin(w, r) == nil {
 		return
 	}
-	if err := r.ParseMultipartForm(10 << 20); err != nil {
-		writeAppErr(w, http.StatusBadRequest, err.Error())
+	release, err := tryImageIO(r.Context(), s.imageGate().receiving)
+	if err != nil {
+		writeAppErr(w, imageUploadStatus(err), err.Error())
 		return
 	}
+	defer release()
+	if err := parseLimitedForm(w, r, imaging.MaxWatermarkBytes+(64<<10)); err != nil {
+		writeAppErr(w, imageUploadStatus(err), "无法读取水印表单或文件过大")
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
 	f, _, err := r.FormFile("file")
 	if err != nil {
 		writeAppErr(w, http.StatusBadRequest, "请上传 PNG 水印图标")
 		return
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(f, imaging.MaxWatermarkBytes+1))
 	if err != nil {
 		writeAppErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dst := filepath.Join(s.store.DataDir(), "watermark.png")
-	if err := os.WriteFile(dst, raw, 0644); err != nil {
-		writeAppErr(w, http.StatusInternalServerError, err.Error())
+	err = func() error {
+		done, err := s.admitImage(r.Context())
+		if err != nil {
+			return err
+		}
+		defer done()
+		_, err = imaging.DecodeWatermark(raw)
+		if err != nil {
+			return err
+		}
+		return r.Context().Err()
+	}()
+	if err != nil {
+		writeAppErr(w, imageUploadStatus(err), err.Error())
+		return
+	}
+	if err := replaceWatermark(s.store.DataDir(), raw); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, "无法保存水印文件")
 		return
 	}
 	writeAppOK(w, map[string]any{"uploaded": true})
+}
+
+func replaceWatermark(dir string, raw []byte) error {
+	tmp, err := os.CreateTemp(dir, ".watermark-*.png")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(raw)
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, "watermark.png"))
 }
 
 // Admin Storage Strategies

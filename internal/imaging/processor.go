@@ -2,6 +2,7 @@ package imaging
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/binary"
@@ -13,12 +14,14 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
@@ -46,15 +49,15 @@ type ProcessOptions struct {
 }
 
 type ProcessedResult struct {
-	Data        []byte
-	ThumbWebP   []byte
-	MimeType    string
-	Extension   string
-	Width       int
-	Height      int
-	MD5         string
-	SHA1        string
-	IsAnimated  bool
+	Data       []byte
+	ThumbWebP  []byte
+	MimeType   string
+	Extension  string
+	Width      int
+	Height     int
+	MD5        string
+	SHA1       string
+	IsAnimated bool
 }
 
 var (
@@ -111,20 +114,6 @@ func detectFormat(raw []byte) string {
 		return "webp"
 	}
 	return ""
-}
-
-func isAnimatedWebP(raw []byte) bool {
-	if len(raw) < 21 {
-		return false
-	}
-	if !bytes.Equal(raw[:4], []byte("RIFF")) || !bytes.Equal(raw[8:12], []byte("WEBP")) {
-		return false
-	}
-	if bytes.Equal(raw[12:16], []byte("VP8X")) {
-		flags := raw[20]
-		return (flags & 0x02) != 0
-	}
-	return bytes.Contains(raw[:minInt(len(raw), 256)], []byte("ANIM"))
 }
 
 func minInt(a, b int) int {
@@ -300,14 +289,48 @@ func calcPosition(canvasW, canvasH, boxW, boxH, pad int, pos string) (int, int) 
 	}
 }
 
-func applyWatermark(canvas *image.NRGBA, wm WatermarkSpec) {
+const MaxWatermarkBytes = 8 << 20
+
+func DecodeWatermark(raw []byte) (image.Image, error) {
+	if len(raw) > MaxWatermarkBytes {
+		return nil, fmt.Errorf("%w：水印文件不得超过 8 MiB", ErrImageLimit)
+	}
+	if detectFormat(raw) != "png" {
+		return nil, fmt.Errorf("%w：水印必须是 PNG", ErrImageFormat)
+	}
+	limits := DefaultLimits()
+	limits.MaxSide, limits.MaxPixels = 1024, 1024*1024
+	if _, _, err := preflight(raw, limits); err != nil {
+		return nil, err
+	}
+	logo, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("%w：PNG 水印损坏", ErrImageFormat)
+	}
+	return logo, nil
+}
+
+func loadWatermarkImage(path string) (image.Image, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w：无法读取 PNG 水印，请重新上传", ErrImageFormat)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, MaxWatermarkBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w：无法读取 PNG 水印", ErrImageFormat)
+	}
+	return DecodeWatermark(raw)
+}
+
+func applyWatermark(canvas *image.NRGBA, wm WatermarkSpec) error {
 	if !wm.Enabled {
-		return
+		return nil
 	}
 	w := canvas.Bounds().Dx()
 	h := canvas.Bounds().Dy()
 	if w < 180 || h < 100 {
-		return
+		return nil
 	}
 	opacity := wm.Opacity
 	if opacity <= 0 || opacity > 100 {
@@ -316,37 +339,36 @@ func applyWatermark(canvas *image.NRGBA, wm WatermarkSpec) {
 	alpha := uint8(math.Round(float64(opacity) / 100.0 * 255.0))
 	pad := maxInt(16, minInt(w, h)/35)
 
-	if wm.Type == "image" && wm.ImagePath != "" {
-		if f, err := os.Open(wm.ImagePath); err == nil {
-			logoImg, _, err := image.Decode(f)
-			f.Close()
-			if err == nil {
-				pct := wm.Size
-				if pct < 3 || pct > 80 {
-					pct = 15
-				}
-				targetW := maxInt(32, w*pct/100)
-				origB := logoImg.Bounds()
-				if origB.Dx() > 0 && origB.Dy() > 0 {
-					targetH := maxInt(1, origB.Dy()*targetW/origB.Dx())
-					scaled := image.NewNRGBA(image.Rect(0, 0, targetW, targetH))
-					xdraw.CatmullRom.Scale(scaled, scaled.Bounds(), logoImg, origB, xdraw.Over, nil)
-					ox, oy := calcPosition(w, h, targetW, targetH, pad, wm.Position)
-					mask := image.NewUniform(color.Alpha{A: alpha})
-					draw.DrawMask(canvas, image.Rect(ox, oy, ox+targetW, oy+targetH), scaled, image.Point{}, mask, image.Point{}, draw.Over)
-				}
-			}
+	if wm.Type == "image" {
+		logo, err := loadWatermarkImage(wm.ImagePath)
+		if err != nil {
+			return err
 		}
-		return
+		pct := wm.Size
+		if pct < 3 || pct > 80 {
+			pct = 15
+		}
+		b := logo.Bounds()
+		targetW := maxInt(32, w*pct/100)
+		targetH := maxInt(1, b.Dy()*targetW/b.Dx())
+		if maxH := h - 2*pad; targetH > maxH {
+			targetW, targetH = maxInt(1, b.Dx()*maxH/b.Dy()), maxH
+		}
+		scaled := image.NewNRGBA(image.Rect(0, 0, targetW, targetH))
+		xdraw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), logo, b, xdraw.Src, nil)
+		ox, oy := calcPosition(w, h, targetW, targetH, pad, wm.Position)
+		mask := image.NewUniform(color.Alpha{A: alpha})
+		draw.DrawMask(canvas, image.Rect(ox, oy, ox+targetW, oy+targetH), scaled, image.Point{}, mask, image.Point{}, draw.Over)
+		return nil
 	}
 
 	txt := strings.TrimSpace(wm.Text)
 	if txt == "" {
-		return
+		return nil
 	}
 	fnt := loadWatermarkFont()
 	if fnt == nil {
-		return
+		return nil
 	}
 	fontPx := float64(wm.Size)
 	if fontPx < 10 || fontPx > 200 {
@@ -362,7 +384,7 @@ func applyWatermark(canvas *image.NRGBA, wm WatermarkSpec) {
 		Hinting: font.HintingFull,
 	})
 	if err != nil {
-		return
+		return nil
 	}
 	defer face.Close()
 
@@ -399,6 +421,7 @@ func applyWatermark(canvas *image.NRGBA, wm WatermarkSpec) {
 		Dot:  fixed.P(ox, baselineY),
 	}
 	dMain.DrawString(txt)
+	return nil
 }
 
 func maxInt(a, b int) int {
@@ -427,7 +450,7 @@ func resizeMax(src *image.NRGBA, maxDim int) *image.NRGBA {
 	return dst
 }
 
-func encodeWebP(img *image.NRGBA, quality int) ([]byte, error) {
+func encodeWebP(ctx context.Context, img *image.NRGBA, quality int) ([]byte, error) {
 	if quality <= 0 || quality > 100 {
 		quality = 85
 	}
@@ -450,20 +473,35 @@ func encodeWebP(img *image.NRGBA, quality int) ([]byte, error) {
 	inFile := filepath.Join(tmpDir, "in.png")
 	outFile := filepath.Join(tmpDir, "out.webp")
 
-	var pngBuf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&pngBuf, img); err != nil {
+	f, err := os.Create(inFile)
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(inFile, pngBuf.Bytes(), 0600); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	err = enc.Encode(f, img)
+	closeErr := f.Close()
+	if err != nil {
 		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 
-	cmd := exec.Command(cwebpPath, "-quiet", "-q", fmt.Sprintf("%d", quality), "-metadata", "none", inFile, "-o", outFile)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("cwebp 转码失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(deadline, cwebpPath, "-quiet", "-q", fmt.Sprintf("%d", quality), "-metadata", "none", inFile, "-o", outFile)
+	err = cmd.Run()
+	if deadline.Err() != nil {
+		return nil, fmt.Errorf("WebP 转码超时或已取消：%w", deadline.Err())
 	}
-	return os.ReadFile(outFile)
+	if err != nil {
+		return nil, fmt.Errorf("WebP 转码失败：%w", err)
+	}
+	data, err := os.ReadFile(outFile)
+	if err != nil {
+		return nil, fmt.Errorf("WebP 转码未生成输出")
+	}
+	return data, nil
 }
 
 func hashes(b []byte) (string, string) {
@@ -593,26 +631,43 @@ func stripWebPMetadataLossless(raw []byte) ([]byte, bool) {
 }
 
 func ProcessImage(raw []byte, opts ProcessOptions) (*ProcessedResult, error) {
-	format := detectFormat(raw)
-	if format == "" {
-		return nil, fmt.Errorf("不支持的图片格式（仅支持 JPG / PNG / WebP / GIF）")
+	return ProcessImageContext(context.Background(), raw, opts, nil)
+}
+
+// ProcessImageContext runs preflight before decoding. Inspect receives only
+// the already-decoded image (first frame for GIF), before transformations.
+func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, inspect func(image.Image) error) (*ProcessedResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	format, _, preflightErr := preflight(raw, DefaultLimits())
+	if preflightErr != nil {
+		return nil, preflightErr
 	}
 	if opts.Quality <= 0 || opts.Quality > 100 {
 		opts.Quality = 85
 	}
 
-	// 1. Animated GIF protection
+	var decoded image.Image
+	var err error
+	orient := 1
 	if format == "gif" {
 		g, err := gif.DecodeAll(bytes.NewReader(raw))
 		if err != nil {
-			return nil, fmt.Errorf("解析 GIF 失败: %w", err)
+			return nil, fmt.Errorf("%w：GIF 解码失败", ErrImageFormat)
 		}
+		decoded = g.Image[0]
 		if len(g.Image) > 1 {
-			firstFrame := toNRGBA(g.Image[0])
+			if inspect != nil {
+				if err := inspect(decoded); err != nil {
+					return nil, err
+				}
+			}
+			firstFrame := toNRGBA(decoded)
 			thumbImg := resizeMax(firstFrame, 440)
-			thumbBytes, err := encodeWebP(thumbImg, 78)
+			thumbBytes, err := encodeWebP(ctx, thumbImg, 78)
 			if err != nil {
-				thumbBytes = raw
+				return nil, err
 			}
 			m5, s1 := hashes(raw)
 			return &ProcessedResult{
@@ -629,31 +684,7 @@ func ProcessImage(raw []byte, opts ProcessOptions) (*ProcessedResult, error) {
 		}
 	}
 
-	// 2. Animated WebP protection
-	if format == "webp" && isAnimatedWebP(raw) {
-		cfg, err := webp.DecodeConfig(bytes.NewReader(raw))
-		w, h := 0, 0
-		if err == nil {
-			w, h = cfg.Width, cfg.Height
-		}
-		m5, s1 := hashes(raw)
-		return &ProcessedResult{
-			Data:       raw,
-			ThumbWebP:  raw,
-			MimeType:   "image/webp",
-			Extension:  "webp",
-			Width:      w,
-			Height:     h,
-			MD5:        m5,
-			SHA1:       s1,
-			IsAnimated: true,
-		}, nil
-	}
-
-	// 3. Decode static image + EXIF Orientation auto-rotation (strips 100% of EXIF metadata)
-	var decoded image.Image
-	var err error
-	orient := 1
+	// Decode static image + EXIF orientation auto-rotation.
 	switch format {
 	case "jpeg":
 		orient = readJPEGExifOrientation(raw)
@@ -662,22 +693,27 @@ func ProcessImage(raw []byte, opts ProcessOptions) (*ProcessedResult, error) {
 		decoded, err = png.Decode(bytes.NewReader(raw))
 	case "webp":
 		decoded, err = webp.Decode(bytes.NewReader(raw))
-	case "gif":
-		decoded, err = gif.Decode(bytes.NewReader(raw))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("图片解码失败: %w", err)
+		return nil, fmt.Errorf("%w：%s 解码失败", ErrImageFormat, format)
+	}
+	if inspect != nil {
+		if err := inspect(decoded); err != nil {
+			return nil, err
+		}
 	}
 
 	canvas := applyOrientation(decoded, orient)
-	applyWatermark(canvas, opts.Watermark)
+	if err := applyWatermark(canvas, opts.Watermark); err != nil {
+		return nil, err
+	}
 
 	w := canvas.Bounds().Dx()
 	h := canvas.Bounds().Dy()
 
 	// 4. Generate 440px fast thumbnail
 	thumbCanvas := resizeMax(canvas, 440)
-	thumbBytes, err := encodeWebP(thumbCanvas, 78)
+	thumbBytes, err := encodeWebP(ctx, thumbCanvas, 78)
 	if err != nil {
 		return nil, err
 	}
@@ -688,7 +724,7 @@ func ProcessImage(raw []byte, opts ProcessOptions) (*ProcessedResult, error) {
 
 	hasCwebp, _ := exec.LookPath("cwebp")
 	if opts.ConvertToWebP && hasCwebp != "" {
-		outBytes, err = encodeWebP(canvas, opts.Quality)
+		outBytes, err = encodeWebP(ctx, canvas, opts.Quality)
 		if err != nil {
 			return nil, err
 		}
@@ -744,7 +780,7 @@ func ProcessImage(raw []byte, opts ProcessOptions) (*ProcessedResult, error) {
 			outExt = "png"
 		case "webp":
 			if hasCwebp != "" {
-				outBytes, err = encodeWebP(canvas, maxInt(opts.Quality, 95))
+				outBytes, err = encodeWebP(ctx, canvas, maxInt(opts.Quality, 95))
 				outMime, outExt = "image/webp", "webp"
 			} else {
 				err = png.Encode(&buf, canvas)

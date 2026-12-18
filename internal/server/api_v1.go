@@ -138,13 +138,19 @@ func (s *Server) handleV1Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxMem := (cfg.MaxUploadSizeMB + 8) << 20
-	if err := r.ParseMultipartForm(maxMem); err != nil {
-		writeV1Err(w, http.StatusBadRequest, "解析上传表单失败: "+err.Error())
+	release, err := tryImageIO(r.Context(), s.imageGate().receiving)
+	if err != nil {
+		writeV1Err(w, imageUploadStatus(err), err.Error())
 		return
 	}
-	_, fh, err := r.FormFile("file")
-	if err != nil {
+	defer release()
+	if err := parseImageForm(w, r, uploadByteLimit(cfg, u)); err != nil {
+		writeV1Err(w, imageUploadStatus(err), "上传表单无效或文件过大")
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	fh := firstImageFile(r)
+	if fh == nil {
 		writeV1Err(w, http.StatusBadRequest, "缺少图片字段 file")
 		return
 	}
@@ -164,14 +170,14 @@ func (s *Server) handleV1Upload(w http.ResponseWriter, r *http.Request) {
 		webpPtr = &b
 	}
 
-	img, err := s.HandleCoreUpload(r.Context(), r, u, fh, UploadOverrides{
+	img, err := s.handleCoreUpload(r.Context(), r, u, fh, UploadOverrides{
 		StrategyID:  stID,
 		AlbumID:     alID,
 		Visibility:  vis,
 		ConvertWebP: webpPtr,
 	})
 	if err != nil {
-		writeV1Err(w, http.StatusBadRequest, err.Error())
+		writeV1Err(w, imageUploadStatus(err), err.Error())
 		return
 	}
 	writeV1OK(w, "上传成功", formatV1Image(*img))
