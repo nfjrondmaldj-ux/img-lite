@@ -18,6 +18,7 @@ const cfg = reactive({
   site_name: '',
   site_url: '',
   image_base_url: '',
+  image_domain_mode: 'off',
   proxy: { mode: 'direct', trusted: '', header: '' },
   allow_guest_upload: false,
   allow_register: false,
@@ -98,16 +99,19 @@ async function saveSettings(network = {}) {
   if (saving.value) return
   saving.value = true
   try {
-    const { proxy, site_url, image_base_url, ...general } = cfg
+    const { proxy, site_url, image_base_url, image_domain_mode, image_domain_verified, ...general } = cfg
     const body = { ...(network.proxy ? network : general), network_revision: networkRevision.value }
     const res = await apiFetch('/api/app/admin/settings', { method: 'PUT', body })
     networkRevision.value = res.network_revision
     if (network.proxy) {
       const saved = res.settings
-      Object.assign(cfg, { proxy: saved.proxy, site_url: saved.site_url, image_base_url: saved.image_base_url })
+      Object.assign(cfg, {
+        proxy: saved.proxy, site_url: saved.site_url, image_base_url: saved.image_base_url,
+        image_domain_mode: saved.image_domain_mode || 'off'
+      })
     } else Object.assign(cfg, res.settings)
     if (res.tg_status) Object.assign(tgStatus, res.tg_status)
-    notify(network.proxy ? '代理与域名已保存，请重新核对真实 IP；公开图片基址暂不启用' : '配置已保存并立即生效')
+    notify(network.proxy ? '代理与域名已保存，请重新核对真实 IP' : '配置已保存并立即生效')
     emit('settingsUpdated')
   } catch (e) {
     notify(e.message, 'error')
@@ -399,7 +403,7 @@ onMounted(() => {
     </div>
 
     <NetworkSettings v-if="settingsReady" :key="networkRevision" :active="subTab === 'network'" :saving="saving"
-      :proxy="cfg.proxy" :site-url="cfg.site_url" :image-base-url="cfg.image_base_url"
+      :proxy="cfg.proxy" :site-url="cfg.site_url" :image-base-url="cfg.image_base_url" :image-domain-mode="cfg.image_domain_mode"
       @open="subTab = 'network'" @save="saveSettings" />
 
     <!-- 1. General / Watermark / Hotlink -->

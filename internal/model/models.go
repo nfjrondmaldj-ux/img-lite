@@ -15,6 +15,7 @@ type BootConfig struct {
 
 type SystemSettings struct {
 	Proxy                clientip.Config `json:"proxy"`
+	ImageDomainMode      string          `json:"image_domain_mode"`
 	ImageBaseURL         string          `json:"image_base_url"`
 	SiteName             string          `json:"site_name"`
 	SiteURL              string          `json:"site_url"`

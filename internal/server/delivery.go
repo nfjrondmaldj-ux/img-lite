@@ -52,7 +52,7 @@ func (s *Server) checkRefererAllowed(w http.ResponseWriter, r *http.Request) boo
 		refHost = refHost[:idx]
 	}
 	// Always allow our own dashboard / album share pages
-	if refHost == reqHost {
+	if refHost == reqHost || (isMediaRequest(r) && refHost == originName(cfg.SiteURL)) {
 		return true
 	}
 
@@ -76,6 +76,9 @@ func (s *Server) checkRefererAllowed(w http.ResponseWriter, r *http.Request) boo
 }
 
 func (s *Server) canViewImage(r *http.Request, img *model.Image) bool {
+	if isMediaRequest(r) {
+		return img.Visibility == "public"
+	}
 	if img.Visibility != "private" {
 		return true
 	}
@@ -124,6 +127,10 @@ func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.canViewImage(r, img) {
+		if isMediaRequest(r) {
+			http.NotFound(w, r)
+			return
+		}
 		http.Error(w, "403 Forbidden (Private Image)", http.StatusForbidden)
 		return
 	}
@@ -171,6 +178,10 @@ func (s *Server) handleServeThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.canViewImage(r, img) {
+		if isMediaRequest(r) {
+			http.NotFound(w, r)
+			return
+		}
 		http.Error(w, "403 Forbidden", http.StatusForbidden)
 		return
 	}

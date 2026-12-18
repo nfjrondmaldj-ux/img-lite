@@ -20,11 +20,12 @@ import (
 
 type networkKey struct{}
 type requestNetwork struct {
-	client   clientip.Result
-	secure   bool
-	base     string
-	mode     string
-	revision string
+	client    clientip.Result
+	secure    bool
+	base      string
+	imageBase string
+	mode      string
+	revision  string
 }
 
 func (s *Server) proxies() *clientip.Resolver {
@@ -35,19 +36,18 @@ func (s *Server) proxies() *clientip.Resolver {
 	return s.resolver
 }
 
-// Freeze the policy at first use. Static assets don't need a settings query.
-func (s *Server) withNetwork(r *http.Request) *http.Request {
-	load := sync.OnceValue(func() requestNetwork { return s.resolveNetwork(r) })
+// Freeze the network policy and public origins for the whole request.
+func (s *Server) withNetwork(r *http.Request, cfg model.SystemSettings) *http.Request {
+	load := sync.OnceValue(func() requestNetwork { return s.resolveNetwork(r, cfg) })
 	return r.WithContext(context.WithValue(r.Context(), networkKey{}, load))
 }
 func (s *Server) network(r *http.Request) requestNetwork {
 	if load, ok := r.Context().Value(networkKey{}).(func() requestNetwork); ok {
 		return load()
 	}
-	return s.resolveNetwork(r)
+	return s.resolveNetwork(r, s.store.GetSettings())
 }
-func (s *Server) resolveNetwork(r *http.Request) requestNetwork {
-	cfg := s.store.GetSettings()
+func (s *Server) resolveNetwork(r *http.Request, cfg model.SystemSettings) requestNetwork {
 	resolver := s.proxies()
 	info := resolver.Info()
 	client := resolver.Resolve(r, cfg.Proxy)
@@ -58,7 +58,7 @@ func (s *Server) resolveNetwork(r *http.Request) requestNetwork {
 	if mode == "" {
 		mode = "direct"
 	}
-	n := requestNetwork{client: client, secure: secure || strings.HasPrefix(base, "https://"), base: base, mode: mode}
+	n := requestNetwork{client: client, secure: secure || strings.HasPrefix(base, "https://"), base: base, mode: mode, imageBase: activeImageOrigin(cfg)}
 	if strings.HasPrefix(r.URL.Path, "/api/app/admin/proxy") {
 		// Bind two diagnostic samples to one instance, effective policy and origin.
 		if info != resolver.Info() {
@@ -79,7 +79,7 @@ func (s *Server) baseURL(r *http.Request) string {
 
 // Return a fingerprint, never the signed payload (which is reversible).
 func (s *Server) networkRevision(cfg model.SystemSettings) string {
-	raw, _ := json.Marshal([]any{cfg.Proxy, cfg.SiteURL, cfg.ImageBaseURL})
+	raw, _ := json.Marshal([]any{cfg.Proxy, cfg.SiteURL, cfg.ImageBaseURL, cfg.ImageDomainMode})
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(s.signPayload("settings:"+string(raw)))))
 }
 

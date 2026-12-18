@@ -4,16 +4,23 @@ import { Play, RefreshCw, ShieldAlert } from 'lucide-vue-next'
 import { apiFetch, formatTime, notify } from '../api'
 import { publicOrigin, updateSeconds } from '../origins'
 
-const props = defineProps({ active: Boolean, saving: Boolean, proxy: Object, siteUrl: String, imageBaseUrl: String })
+const props = defineProps({
+  active: Boolean, saving: Boolean, proxy: Object,
+  siteUrl: String, imageBaseUrl: String, imageDomainMode: String
+})
 const emit = defineEmits(['open', 'save'])
 
 // Keep trial values out of the shared settings submitted by the other tabs.
 const site = publicOrigin(props.siteUrl)
 const image = publicOrigin(props.imageBaseUrl)
+const savedMode = props.imageDomainMode || 'off'
+const locked = savedMode !== 'off'
 const invalidBase = site === null || image === null
 const form = reactive({
   site: site || '',
   image: image || '',
+  imageMode: savedMode,
+  verified: false,
   mode: props.proxy?.mode || 'direct',
   trusted: props.proxy?.trusted || '',
   header: props.proxy?.header || 'X-Real-IP'
@@ -108,10 +115,28 @@ function save() {
   if (site_url === null || image_base_url === null) {
     return notify(`${site_url === null ? '站点' : '公开图片'}基址只能包含 HTTP(S) 协议、主机和可选端口`, 'error')
   }
+  if (!['off', 'readonly', 'active'].includes(form.imageMode)) return notify('图片域名模式无效', 'error')
+  if (locked && (site_url !== site || image_base_url !== image || form.imageMode === 'off')) {
+    return notify('为保留历史链接，不能更改两项基址或关闭图片入口。请切回只读。', 'error')
+  }
+  const activating = form.imageMode === 'active' && savedMode !== 'active'
+  if (activating && (savedMode !== 'readonly' || !form.verified)) {
+    return notify('请先保存只读模式，并确认已通过真实域名验证', 'error')
+  }
+  if (form.imageMode !== 'off') {
+    if (!site_url || !image_base_url) return notify('请填写站点基址和公开图片基址', 'error')
+    const main = new URL(site_url)
+    const images = new URL(image_base_url)
+    if (main.hostname === images.hostname) return notify('图片站和主站必须使用不同的主机名，仅更换端口无效', 'error')
+    if (main.protocol === 'https:' && images.protocol !== 'https:') return notify('主站使用 HTTPS 时，图片站也必须使用 HTTPS', 'error')
+  }
   if (((site === null && !site_url) || (image === null && !image_base_url)) &&
       !confirm('原基址格式无效且已隐藏。确认清空未重新填写的无效基址？')) return
   const proxy = candidate()
-  if (proxy) emit('save', { site_url, image_base_url, proxy })
+  if (proxy) emit('save', {
+    site_url, image_base_url, image_domain_mode: form.imageMode, proxy,
+    ...(activating ? { image_domain_verified: true } : {})
+  })
 }
 
 watch(() => props.proxy, () => { revision++; resetGate(); diagnose('read') })
@@ -196,13 +221,27 @@ onMounted(() => diagnose('read'))
       <p v-if="current" class="break-all">当前站点基址：{{ effectiveSite || '未确定，使用相对链接' }}</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <label>站点基址（分享、API 与机器人链接）
-          <input v-model="form.site" type="url" name="site_url" placeholder="https://img.example.com" class="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
+          <input v-model="form.site" type="url" name="site_url" :readonly="locked" placeholder="https://img.example.com" class="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 read-only:text-slate-500 dark:read-only:text-slate-400" />
         </label>
-        <label>公开图片基址（可选，仅保存，暂不切换外链）
-          <input v-model="form.image" type="url" name="image_base_url" placeholder="https://cdn.example.com" class="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
+        <label>公开图片基址（关闭时可留空）
+          <input v-model="form.image" type="url" name="image_base_url" :readonly="locked" placeholder="https://cdn.example.com" class="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 read-only:text-slate-500 dark:read-only:text-slate-400" />
         </label>
       </div>
-      <p class="text-slate-500 dark:text-slate-400">仅填写 HTTP(S) 协议、主机与可选端口，不含凭据、子路径、查询参数或片段。存储路径请在基础设置中单独配置。建议明确填写站点基址，否则可能只生成相对链接。</p>
+      <p v-if="!locked" class="text-slate-500 dark:text-slate-400">仅填写 HTTP(S) 协议、主机与可选端口，不含凭据、子路径、查询参数或片段。独立图片域名须与主站使用不同的主机名；主站使用 HTTPS 时，图片站也须使用 HTTPS。</p>
+      <p v-else class="text-slate-500 dark:text-slate-400">为保留历史链接，两项基址已锁定，图片入口不能关闭。要停止生成图片域名外链，请切回只读并保存。</p>
+      <label class="block">独立图片域名
+        <select v-model="form.imageMode" name="image_domain_mode" class="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
+          <option value="off" :disabled="locked">关闭 · 沿用单域名</option>
+          <option value="readonly">只读 · 保留图片访问，不生成新外链</option>
+          <option value="active" :disabled="savedMode === 'off'">启用 · 生成公开图片外链</option>
+        </select>
+      </label>
+      <p class="text-slate-500 dark:text-slate-400">启用后，公开原图和缩略图使用独立图片域名。已配置存储直链（direct）时，公开原图仍优先使用存储直链。私有图片和授权分享仍走主站。</p>
+      <p v-if="!locked" class="text-slate-500 dark:text-slate-400">仅填写图片基址不会启用。请先核对两项基址，保存为只读后基址将锁定。通过真实域名验证后再启用。</p>
+      <label v-if="savedMode === 'readonly'" class="flex items-start gap-2 rounded-xl p-3 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
+        <input v-model="form.verified" name="image_domain_verified" type="checkbox" :required="form.imageMode === 'active'" class="mt-0.5 accent-indigo-600" />
+        启用前确认：我已通过真实图片域名核对证书和回源对端，验证公开原图与缩略图可读、私有图不可读，且无法访问后台、登录、上传和 API，浏览器不发送主站登录 Cookie。
+      </label>
     </section>
     <button type="submit" :disabled="!!busy || saving" class="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-md shadow-indigo-600/20 disabled:opacity-50">{{ saving ? '保存中…' : '保存代理与域名' }}</button>
   </form>

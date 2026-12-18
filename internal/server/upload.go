@@ -102,6 +102,10 @@ func expandPathTemplate(tpl string, now time.Time, slug, md5Hex, originBase, ext
 }
 
 func (s *Server) PopulateImageLinksWithBase(base string, img *model.Image, strategyMap map[int64]model.Strategy) {
+	s.populateLinks(base, activeImageOrigin(s.store.GetSettings()), img, strategyMap)
+}
+
+func (s *Server) populateLinks(base, media string, img *model.Image, strategyMap map[int64]model.Strategy) {
 	var st model.Strategy
 	if strategyMap != nil {
 		st = strategyMap[img.StrategyID]
@@ -109,6 +113,9 @@ func (s *Server) PopulateImageLinksWithBase(base string, img *model.Image, strat
 		st = *got
 	}
 
+	if img.Visibility == "public" && media != "" {
+		base = media
+	}
 	var imgURL string
 	if st.URLMode == "direct" && st.CustomDomain != "" && img.Visibility == "public" {
 		imgURL = strings.TrimRight(st.CustomDomain, "/") + "/" + strings.TrimLeft(img.StoredPath, "/")
@@ -130,7 +137,12 @@ func (s *Server) PopulateImageLinksWithBase(base string, img *model.Image, strat
 }
 
 func (s *Server) PopulateImageLinks(r *http.Request, img *model.Image, strategyMap map[int64]model.Strategy) {
-	s.PopulateImageLinksWithBase(s.baseURL(r), img, strategyMap)
+	if r == nil {
+		s.PopulateImageLinksWithBase(s.baseURL(nil), img, strategyMap)
+		return
+	}
+	n := s.network(r)
+	s.populateLinks(n.base, n.imageBase, img, strategyMap)
 }
 
 func (s *Server) checkGuestLimit(ip string, cfg model.SystemSettings) error {
@@ -407,7 +419,7 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 		return nil, fmt.Errorf("保存图片元数据失败: %w", err)
 	}
 
-	s.PopulateImageLinksWithBase(base, img, map[int64]model.Strategy{st.ID: *st})
+	s.populateLinks(base, activeImageOrigin(cfg), img, map[int64]model.Strategy{st.ID: *st})
 	return img, nil
 }
 

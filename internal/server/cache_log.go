@@ -70,6 +70,9 @@ func (s *Server) noteImages(reason string, imgs []model.Image) {
 	for _, img := range imgs {
 		path := "/" + strings.TrimLeft(img.StoredPath, "/")
 		urls := []string{base + "/i" + path, base + "/t/" + img.Key + ".webp"}
+		if !domainOff(cfg.ImageDomainMode) && validOrigins(cfg) {
+			urls = append(urls, cfg.ImageBaseURL+"/i"+path, cfg.ImageBaseURL+"/t/"+img.Key+".webp")
+		}
 		if prefix := direct[img.StrategyID]; prefix != "" {
 			urls = append(urls, prefix+path)
 		}

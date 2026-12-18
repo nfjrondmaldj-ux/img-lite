@@ -103,6 +103,15 @@ func (s *Server) Handler() http.Handler {
 			strings.HasPrefix(r.URL.Path, "/api/app/shares/") || strings.HasPrefix(r.URL.Path, "/s/") {
 			w.Header().Set("Cache-Control", "private, no-store")
 		}
+		cfg, err := s.store.ReadSettings()
+		if err != nil {
+			w.Header().Set("Cache-Control", "private, no-store")
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if s.routeImageHost(w, r, cfg) {
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept")
@@ -112,7 +121,7 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 		}
-		mux.ServeHTTP(w, s.withNetwork(r))
+		mux.ServeHTTP(w, s.withNetwork(r, cfg))
 	})
 }
 

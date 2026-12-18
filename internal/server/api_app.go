@@ -1055,6 +1055,7 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	req := struct {
 		model.SystemSettings
 		Revision string `json:"network_revision"`
+		Verified bool   `json:"image_domain_verified"`
 	}{SystemSettings: current}
 	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) || json.Unmarshal(body, &req) != nil {
 		writeAppErr(w, http.StatusBadRequest, "参数错误")
@@ -1063,6 +1064,14 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	cfg := req.SystemSettings
 	if err := validateNetwork(&cfg); err != nil {
 		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !domainOff(cfg.ImageDomainMode) && !hostMatches(r.Host, cfg.SiteURL) {
+		writeAppErr(w, 400, "请从填写的主站地址登录后再设置图片域名，检查反代是否保留 Host")
+		return
+	}
+	if err := checkDomainChange(current, cfg, req.Verified); err != nil {
+		writeAppErr(w, 400, err.Error())
 		return
 	}
 	before := s.networkRevision(current)
