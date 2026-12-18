@@ -68,7 +68,7 @@ func formatV1Image(img model.Image) map[string]any {
 
 // POST /api/v1/tokens
 func (s *Server) handleV1CreateToken(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.network(r).client.IP
 	if !s.checkLoginRateLimit(ip) {
 		writeV1Err(w, http.StatusTooManyRequests, "登录尝试过于频繁，请 10 分钟后再试")
 		return

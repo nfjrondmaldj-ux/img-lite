@@ -1,5 +1,7 @@
 package model
 
+import "img-lite/internal/clientip"
+
 type BootConfig struct {
 	Driver     string `json:"driver"` // "sqlite" or "mysql"
 	SQLitePath string `json:"sqlite_path"`
@@ -12,18 +14,20 @@ type BootConfig struct {
 }
 
 type SystemSettings struct {
-	SiteName             string `json:"site_name"`
-	SiteURL              string `json:"site_url"`
-	AllowGuestUpload     bool   `json:"allow_guest_upload"`
-	AllowRegister        bool   `json:"allow_register"`
-	RequireInvite        bool   `json:"require_invite"`
-	OriginalUploadPolicy string `json:"original_upload_policy"` // "whitelist", "all_users", "admin_only"
-	DefaultQuotaMB       int64  `json:"default_quota_mb"`
-	MaxUploadSizeMB      int64  `json:"max_upload_size_mb"`
-	PathTemplate         string `json:"path_template"` // e.g. "{Y}/{m}/{d}/{uniq}"
-	DefaultStrategyID    int64  `json:"default_strategy_id"`
-	ConvertToWebP        bool   `json:"convert_to_webp"`
-	ImageQuality         int    `json:"image_quality"` // 1-100, default 85
+	Proxy                clientip.Config `json:"proxy"`
+	ImageBaseURL         string          `json:"image_base_url"`
+	SiteName             string          `json:"site_name"`
+	SiteURL              string          `json:"site_url"`
+	AllowGuestUpload     bool            `json:"allow_guest_upload"`
+	AllowRegister        bool            `json:"allow_register"`
+	RequireInvite        bool            `json:"require_invite"`
+	OriginalUploadPolicy string          `json:"original_upload_policy"` // "whitelist", "all_users", "admin_only"
+	DefaultQuotaMB       int64           `json:"default_quota_mb"`
+	MaxUploadSizeMB      int64           `json:"max_upload_size_mb"`
+	PathTemplate         string          `json:"path_template"` // e.g. "{Y}/{m}/{d}/{uniq}"
+	DefaultStrategyID    int64           `json:"default_strategy_id"`
+	ConvertToWebP        bool            `json:"convert_to_webp"`
+	ImageQuality         int             `json:"image_quality"` // 1-100, default 85
 
 	// Watermark
 	WatermarkEnabled  bool   `json:"watermark_enabled"`

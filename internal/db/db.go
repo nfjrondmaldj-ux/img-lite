@@ -344,11 +344,23 @@ func (s *Store) IsInitialized() (bool, error) {
 }
 
 func (s *Store) GetSettings() model.SystemSettings {
+	cfg, _ := s.ReadSettings()
+	return cfg
+}
+
+// ReadSettings distinguishes a new installation from unreadable settings.
+// Never persist a fallback snapshot over an existing configuration.
+func (s *Store) ReadSettings() (model.SystemSettings, error) {
 	cfg := model.DefaultSettings()
 	var raw string
 	err := s.DB().QueryRow(`SELECT v FROM settings WHERE k = 'system'`).Scan(&raw)
-	if err == nil && raw != "" {
-		_ = json.Unmarshal([]byte(raw), &cfg)
+	if err != nil && err != sql.ErrNoRows {
+		return cfg, err
+	}
+	if err == nil {
+		if err = json.Unmarshal([]byte(raw), &cfg); err != nil {
+			return model.DefaultSettings(), err
+		}
 	}
 	if cfg.PathTemplate == "" {
 		cfg.PathTemplate = "{Y}/{m}/{d}/{uniq}"
@@ -383,7 +395,7 @@ func (s *Store) GetSettings() model.SystemSettings {
 	if cfg.SMTPTLSMode == "" {
 		cfg.SMTPTLSMode = "ssl"
 	}
-	return cfg
+	return cfg, nil
 }
 
 func (s *Store) SaveSettings(cfg model.SystemSettings) error {

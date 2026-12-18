@@ -8,7 +8,8 @@ import { FORMAT_OPTIONS, apiFetch, copyText, formatBytes, getLinkByFormat, notif
 import LightboxModal from './LightboxModal.vue'
 
 const props = defineProps({
-  user: Object
+  user: Object,
+  siteBaseUrl: String
 })
 const emit = defineEmits(['changed'])
 
@@ -236,7 +237,7 @@ function openShareModal(al) {
 async function createShare() {
   try {
     const res = await apiFetch('/api/app/shares', { method: 'POST', body: shareForm })
-    createdShareURL.value = `${window.location.origin}/s/${res.code}`
+    createdShareURL.value = `${props.siteBaseUrl}/s/${res.code}`
     await copyText(createdShareURL.value, '分享链接已生成并自动复制！')
   } catch (e) {
     notify(e.message, 'error')
@@ -482,7 +483,7 @@ onMounted(() => {
           <div v-if="createdShareURL" class="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 space-y-1.5">
             <div class="text-xs text-emerald-700 dark:text-emerald-300 font-medium">分享链接已生成：</div>
             <div class="flex items-center gap-2">
-              <input readonly :value="createdShareURL" class="flex-1 px-2.5 py-1.5 text-xs font-mono rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800" />
+              <input readonly :value="createdShareURL" class="min-w-0 flex-1 px-2.5 py-1.5 text-xs font-mono rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800" />
               <button @click="copyText(createdShareURL)" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs">复制</button>
             </div>
           </div>

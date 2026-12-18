@@ -5,6 +5,7 @@ import {
   Image as ImageIcon, LogIn
 } from 'lucide-vue-next'
 import { apiFetch, formatBytes, notify, toastState } from './api'
+import { publicOrigin } from './origins'
 import SetupWizard from './components/SetupWizard.vue'
 import AuthView from './components/AuthView.vue'
 import ShareView from './components/ShareView.vue'
@@ -16,6 +17,7 @@ import AdminView from './components/AdminView.vue'
 const bootLoading = ref(true)
 const initialized = ref(true)
 const siteName = ref('Img-Lite 图床')
+const siteBaseURL = ref('')
 const allowGuestUpload = ref(false)
 const allowRegister = ref(false)
 const requireInvite = ref(true)
@@ -63,6 +65,8 @@ async function loadBootstrap() {
     initialized.value = res.initialized
     siteName.value = res.site_name || 'Img-Lite 图床'
     document.title = siteName.value
+    // Only older servers omit the field. An explicit empty base means relative links.
+    siteBaseURL.value = res.site_base_url === undefined ? window.location.origin : publicOrigin(res.site_base_url) || ''
     allowGuestUpload.value = res.allow_guest_upload
     allowRegister.value = res.allow_register
     requireInvite.value = res.require_invite
@@ -157,16 +161,16 @@ onMounted(() => {
   <div v-else class="min-h-screen flex flex-col">
     <!-- Top Header -->
     <header class="sticky top-0 z-30 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
-      <div class="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+      <div class="max-w-6xl mx-auto px-4 h-14 max-sm:mb-10 flex items-center justify-between gap-3">
         <div class="flex items-center gap-5">
           <div @click="currentTab = 'upload'" class="flex items-center gap-2.5 cursor-pointer">
             <div class="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-cyan-500 flex items-center justify-center text-white shadow-xs">
               <ImageIcon class="w-4 h-4" />
             </div>
-            <span class="font-bold text-sm tracking-tight hidden sm:inline">{{ siteName }}</span>
+            <span class="font-bold text-sm tracking-tight max-sm:truncate max-sm:max-w-36">{{ siteName }}</span>
           </div>
 
-          <nav class="flex items-center gap-1">
+          <nav class="flex items-center gap-1 max-sm:absolute max-sm:inset-x-2 max-sm:bottom-2 max-sm:justify-evenly max-sm:[&>button]:px-1 max-sm:[&_svg]:hidden">
             <button @click="currentTab = 'upload'"
               :class="currentTab === 'upload' ? 'bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 font-semibold' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'"
               class="px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1.5 transition">
@@ -237,12 +241,14 @@ onMounted(() => {
       <GalleryView
         v-else-if="currentTab === 'gallery' && user"
         :user="user"
+        :site-base-url="siteBaseURL"
         @changed="refreshStats"
       />
       <TokensSharesView
         v-else-if="currentTab === 'tokens' && user"
         :user="user"
         :can-upload-original="canUploadOriginal"
+        :site-base-url="siteBaseURL"
         :tg-bot-enabled="tgBotEnabled"
         :tg-bot-username="tgBotUsername"
         @user-updated="loadBootstrap"

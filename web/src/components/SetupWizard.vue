@@ -2,12 +2,13 @@
 import { reactive, ref } from 'vue'
 import { ShieldCheck, Sparkles } from 'lucide-vue-next'
 import { apiFetch, notify } from '../api'
+import { publicOrigin } from '../origins'
 
 const emit = defineEmits(['completed'])
 const loading = ref(false)
 const form = reactive({
   site_name: 'Img-Lite 图床',
-  site_url: window.location.origin,
+  site_url: publicOrigin(window.location.origin) || '',
   username: 'admin',
   email: '',
   password: '',
@@ -15,6 +16,8 @@ const form = reactive({
 })
 
 async function submit() {
+  const siteURL = publicOrigin(form.site_url)
+  if (!siteURL) return notify('站点基址仅限 HTTP(S) 协议、主机和可选端口', 'error')
   if (form.password.length < 6) {
     return notify('管理员密码至少需要 6 位', 'error')
   }
@@ -27,7 +30,7 @@ async function submit() {
       method: 'POST',
       body: {
         site_name: form.site_name,
-        site_url: form.site_url,
+        site_url: siteURL,
         username: form.username,
         email: form.email,
         password: form.password
@@ -63,8 +66,8 @@ async function submit() {
         </div>
 
         <div>
-          <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">外部访问主域名 URL（用于生成论坛图片外链）</label>
-          <input v-model="form.site_url" required placeholder="https://img.example.com" class="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">站点基址（请确认对外地址，不含子路径）</label>
+          <input v-model="form.site_url" type="url" required placeholder="https://img.example.com" class="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
         </div>
 
         <div class="grid grid-cols-2 gap-3">

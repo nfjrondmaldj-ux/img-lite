@@ -68,6 +68,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/app/admin/gallery-users", s.handleAdminGalleryUsers)
 	mux.HandleFunc("POST /api/app/admin/block-ip", s.handleAdminBlockIP)
 	mux.HandleFunc("GET /api/app/admin/settings", s.handleAdminGetSettings)
+	mux.HandleFunc("GET /api/app/admin/proxy", s.handleProxyInfo)
+	mux.HandleFunc("POST /api/app/admin/proxy/verify", s.handleProxyVerify)
+	mux.HandleFunc("POST /api/app/admin/proxy/preview", s.handleProxyPreview)
+	mux.HandleFunc("POST /api/app/admin/proxy/cloudflare", s.handleProxyUpdate)
 	mux.HandleFunc("PUT /api/app/admin/settings", s.handleAdminSaveSettings)
 	mux.HandleFunc("POST /api/app/admin/test-smtp", s.handleAdminTestSMTP)
 	mux.HandleFunc("POST /api/app/admin/test-aimod", s.handleAdminTestAIMod)
@@ -104,7 +108,7 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 		}
-		mux.ServeHTTP(w, r)
+		mux.ServeHTTP(w, s.withNetwork(r))
 	})
 }
 

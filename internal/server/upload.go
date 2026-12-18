@@ -167,7 +167,7 @@ func (s *Server) commitUpload(ctx context.Context, img *model.Image) error {
 
 func (s *Server) handleCoreUpload(ctx context.Context, r *http.Request, u *model.User, fh *multipart.FileHeader, ov UploadOverrides) (*model.Image, error) {
 	cfg := s.store.GetSettings()
-	ip := clientIP(r)
+	ip := s.network(r).client.IP
 	if (u == nil || u.Role != "admin") && isIPBlocked(ip, cfg.BlockedIPs) {
 		return nil, fmt.Errorf("当前 IP 已被管理员限制上传")
 	}

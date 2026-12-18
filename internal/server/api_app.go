@@ -23,6 +23,7 @@ import (
 	"img-lite/internal/imaging"
 	"img-lite/internal/model"
 	"img-lite/internal/security"
+	"img-lite/internal/siteurl"
 	"img-lite/internal/storage"
 )
 
@@ -58,6 +59,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 	writeAppOK(w, map[string]any{
 		"initialized":             initOK,
+		"site_base_url":           s.baseURL(r),
 		"site_name":               cfg.SiteName,
 		"allow_guest_upload":      cfg.AllowGuestUpload,
 		"allow_register":          cfg.AllowRegister,
@@ -104,7 +106,7 @@ func (s *Server) handleSendRegisterCode(w http.ResponseWriter, r *http.Request) 
 		writeAppErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	ip := clientIP(r)
+	ip := s.network(r).client.IP
 	if isIPBlocked(ip, cfg.BlockedIPs) {
 		writeAppErr(w, http.StatusForbidden, "当前 IP 已被限制操作")
 		return
@@ -171,6 +173,11 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	req.Email = strings.TrimSpace(req.Email)
+	req.SiteURL, err = siteurl.Normalize(req.SiteURL)
+	if err != nil {
+		writeAppErr(w, http.StatusBadRequest, "主站地址无效，请填写 HTTP(S) 源地址或留空")
+		return
+	}
 	if len(req.Username) < 2 || !strings.Contains(req.Email, "@") || len(req.Password) < 6 {
 		writeAppErr(w, http.StatusBadRequest, "请填写有效用户名、邮箱及至少 6 位密码")
 		return
@@ -188,12 +195,21 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := s.store.GetSettings()
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	cfg, err := s.store.ReadSettings()
+	if err != nil {
+		writeAppErr(w, 500, "无法读取站点配置")
+		return
+	}
 	if strings.TrimSpace(req.SiteName) != "" {
 		cfg.SiteName = strings.TrimSpace(req.SiteName)
 	}
-	cfg.SiteURL = strings.TrimRight(strings.TrimSpace(req.SiteURL), "/")
-	_ = s.store.SaveSettings(cfg)
+	cfg.SiteURL = req.SiteURL
+	if err := s.store.SaveSettings(cfg); err != nil {
+		writeAppErr(w, 500, "管理员已创建，站点配置未保存，请登录后重新设置")
+		return
+	}
 
 	s.setSessionCookie(w, r, u.ID)
 	writeAppOK(w, map[string]any{"user": u})
@@ -201,7 +217,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/app/login
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.network(r).client.IP
 	if !s.checkLoginRateLimit(ip) {
 		writeAppErr(w, http.StatusTooManyRequests, "密码错误次数过多，请 10 分钟后再试")
 		return
@@ -238,7 +254,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 // POST /api/app/register
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.GetSettings()
-	ip := clientIP(r)
+	ip := s.network(r).client.IP
 	if isIPBlocked(ip, cfg.BlockedIPs) {
 		writeAppErr(w, http.StatusForbidden, "当前 IP 已被禁止注册")
 		return
@@ -341,7 +357,7 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		if err := s.verifyCaptchaIfNeeded(
 			r.Context(), cfg, true,
 			r.FormValue("captcha_id"), r.FormValue("captcha_code"), r.FormValue("turnstile_token"),
-			clientIP(r),
+			s.network(r).client.IP,
 		); err != nil {
 			writeAppErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -820,21 +836,24 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := s.baseURL(r)
-	sxcu := map[string]any{
-		"Version":         "15.0.0",
-		"Name":            s.store.GetSettings().SiteName,
-		"DestinationType": "ImageUploader",
-		"RequestMethod":   "POST",
-		"RequestURL":      base + "/api/v1/upload",
-		"Headers": map[string]string{
-			"Authorization": "Bearer " + rawTok,
-			"Accept":        "application/json",
-		},
-		"Body":         "MultipartFormData",
-		"FileFormName": "file",
-		"URL":          "{json:data.links.url}",
-		"ThumbnailURL": "{json:data.links.thumbnail_url}",
-		"ErrorMessage": "{json:message}",
+	var sxcu map[string]any
+	if base != "" {
+		sxcu = map[string]any{
+			"Version":         "15.0.0",
+			"Name":            s.store.GetSettings().SiteName,
+			"DestinationType": "ImageUploader",
+			"RequestMethod":   "POST",
+			"RequestURL":      base + "/api/v1/upload",
+			"Headers": map[string]string{
+				"Authorization": "Bearer " + rawTok,
+				"Accept":        "application/json",
+			},
+			"Body":         "MultipartFormData",
+			"FileFormName": "file",
+			"URL":          "{json:data.links.url}",
+			"ThumbnailURL": "{json:data.links.thumbnail_url}",
+			"ErrorMessage": "{json:message}",
+		}
 	}
 	writeAppOK(w, map[string]any{
 		"token": rawTok,
@@ -964,7 +983,13 @@ func (s *Server) handleAdminBlockIP(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, http.StatusBadRequest, "无效的 IP 地址")
 		return
 	}
-	cfg := s.store.GetSettings()
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	cfg, err := s.store.ReadSettings()
+	if err != nil {
+		writeAppErr(w, 500, "无法读取站点配置")
+		return
+	}
 	if !isIPBlocked(ip, cfg.BlockedIPs) {
 		if strings.TrimSpace(cfg.BlockedIPs) == "" {
 			cfg.BlockedIPs = ip
@@ -983,10 +1008,17 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 	if s.requireAdmin(w, r) == nil {
 		return
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	cfg, err := s.store.ReadSettings()
+	if err != nil {
+		writeAppErr(w, 500, "无法读取站点配置")
+		return
+	}
 	_, hasLogoErr := os.Stat(filepath.Join(s.store.DataDir(), "watermark.png"))
 	tgRunning, tgBotName, tgErr := s.tgBot.Status()
 	writeAppOK(w, map[string]any{
-		"settings":           s.store.GetSettings(),
+		"settings":           cfg,
+		"network_revision":   s.networkRevision(cfg),
 		"has_watermark_logo": hasLogoErr == nil,
 		"tg_status": map[string]any{
 			"running":      tgRunning,
@@ -1000,12 +1032,39 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	if s.requireAdmin(w, r) == nil {
 		return
 	}
-	var cfg model.SystemSettings
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	w.Header().Set("Cache-Control", "private, no-store")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		writeAppErr(w, 400, "参数错误")
+		return
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	current, err := s.store.ReadSettings()
+	if err != nil {
+		writeAppErr(w, 500, "无法读取站点配置")
+		return
+	}
+	// Decode into the current snapshot so partial saves cannot erase trust.
+	req := struct {
+		model.SystemSettings
+		Revision string `json:"network_revision"`
+	}{SystemSettings: current}
+	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) || json.Unmarshal(body, &req) != nil {
 		writeAppErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	cfg.SiteURL = strings.TrimRight(strings.TrimSpace(cfg.SiteURL), "/")
+	cfg := req.SystemSettings
+	if err := validateNetwork(&cfg); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	before := s.networkRevision(current)
+	after := s.networkRevision(cfg)
+	if (before != after || req.Revision != "") && req.Revision != before {
+		writeAppErr(w, http.StatusConflict, "代理或域名设置已变化或缺少版本号，请刷新页面后重新核对")
+		return
+	}
 	if err := s.store.SaveSettings(cfg); err != nil {
 		writeAppErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1017,7 +1076,8 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	}
 	tgRunning, tgBotName, tgErr := s.tgBot.Status()
 	writeAppOK(w, map[string]any{
-		"settings": cfg,
+		"settings":         cfg,
+		"network_revision": after,
 		"tg_status": map[string]any{
 			"running":      tgRunning,
 			"bot_username": tgBotName,

@@ -1,18 +1,24 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import {
-  Settings, ShieldAlert, MailCheck, Send, HardDrive, Users, Database,
+  Settings, Network, ShieldAlert, MailCheck, Send, HardDrive, Users, Database,
   Plus, Trash2, CheckCircle2, Download, RefreshCw, Copy, Edit3, Play
 } from 'lucide-vue-next'
 import { apiFetch, copyText, formatBytes, formatTime, notify } from '../api'
+import NetworkSettings from './NetworkSettings.vue'
 
 const emit = defineEmits(['settingsUpdated'])
-const subTab = ref('general') // 'general' | 'moderation' | 'auth_mail' | 'telegram' | 'strategies' | 'users' | 'database'
+const subTab = ref('general')
+const settingsReady = ref(false)
+const networkRevision = ref('')
+const saving = ref(false)
 
 // 1. Unified SystemSettings State
 const cfg = reactive({
   site_name: '',
   site_url: '',
+  image_base_url: '',
+  proxy: { mode: 'direct', trusted: '', header: '' },
   allow_guest_upload: false,
   allow_register: false,
   require_invite: true,
@@ -78,6 +84,8 @@ async function loadSettings() {
   try {
     const res = await apiFetch('/api/app/admin/settings')
     Object.assign(cfg, res.settings)
+    networkRevision.value = res.network_revision
+    settingsReady.value = true
     hasWatermarkLogo.value = res.has_watermark_logo
     if (res.tg_status) Object.assign(tgStatus, res.tg_status)
   } catch (e) {
@@ -85,14 +93,26 @@ async function loadSettings() {
   }
 }
 
-async function saveSettings() {
+async function saveSettings(network = {}) {
+  if (!settingsReady.value) return notify('请等待设置加载完成，加载失败请刷新页面', 'error')
+  if (saving.value) return
+  saving.value = true
   try {
-    const res = await apiFetch('/api/app/admin/settings', { method: 'PUT', body: cfg })
+    const { proxy, site_url, image_base_url, ...general } = cfg
+    const body = { ...(network.proxy ? network : general), network_revision: networkRevision.value }
+    const res = await apiFetch('/api/app/admin/settings', { method: 'PUT', body })
+    networkRevision.value = res.network_revision
+    if (network.proxy) {
+      const saved = res.settings
+      Object.assign(cfg, { proxy: saved.proxy, site_url: saved.site_url, image_base_url: saved.image_base_url })
+    } else Object.assign(cfg, res.settings)
     if (res.tg_status) Object.assign(tgStatus, res.tg_status)
-    notify('配置已保存并立即生效')
+    notify(network.proxy ? '代理与域名已保存，请重新核对真实 IP；公开图片基址暂不启用' : '配置已保存并立即生效')
     emit('settingsUpdated')
   } catch (e) {
     notify(e.message, 'error')
+  } finally {
+    saving.value = false
   }
 }
 
@@ -355,6 +375,9 @@ onMounted(() => {
       <button @click="subTab = 'general'" :class="subTab === 'general' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'" class="px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition">
         <Settings class="w-3.5 h-3.5" /> 基础 · 水印 · 防盗链
       </button>
+      <button @click="subTab = 'network'" :class="subTab === 'network' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'" class="px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition">
+        <Network class="w-3.5 h-3.5" /> 代理与域名
+      </button>
       <button @click="subTab = 'moderation'" :class="subTab === 'moderation' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'" class="px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition">
         <ShieldAlert class="w-3.5 h-3.5" /> 游客防刷 & 鉴黄鉴广告
       </button>
@@ -375,18 +398,18 @@ onMounted(() => {
       </button>
     </div>
 
+    <NetworkSettings v-if="settingsReady" :key="networkRevision" :active="subTab === 'network'" :saving="saving"
+      :proxy="cfg.proxy" :site-url="cfg.site_url" :image-base-url="cfg.image_base_url"
+      @open="subTab = 'network'" @save="saveSettings" />
+
     <!-- 1. General / Watermark / Hotlink -->
-    <form v-if="subTab === 'general'" @submit.prevent="saveSettings" class="space-y-5">
+    <form v-if="subTab === 'general'" @submit.prevent="saveSettings()" class="space-y-5">
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 space-y-4">
         <h3 class="font-bold text-sm">站点基础与原图权限</h3>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
           <div>
             <label class="block text-slate-500 mb-1">站点名称</label>
             <input v-model="cfg.site_name" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
-          </div>
-          <div>
-            <label class="block text-slate-500 mb-1">对外主域名 URL（用于外链与 TG 机器人链接生成）</label>
-            <input v-model="cfg.site_url" placeholder="https://img.example.com" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
           </div>
           <div>
             <label class="block text-slate-500 mb-1">外链路径命名模板（支持 {Y} {m} {d} {uniq} {md5} {origin}）</label>
@@ -522,7 +545,7 @@ onMounted(() => {
     </form>
 
     <!-- 2. Guest Rate Limits & Content Moderation (QR + AI Vision) -->
-    <form v-else-if="subTab === 'moderation'" @submit.prevent="saveSettings" class="space-y-5">
+    <form v-else-if="subTab === 'moderation'" @submit.prevent="saveSettings()" class="space-y-5">
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 space-y-4">
         <h3 class="font-bold text-sm">游客防刷配额、自动清盘与 IP 黑名单</h3>
         <div class="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
@@ -611,7 +634,7 @@ onMounted(() => {
     </form>
 
     <!-- 3. Captcha & SMTP Email Verification -->
-    <form v-else-if="subTab === 'auth_mail'" @submit.prevent="saveSettings" class="space-y-5">
+    <form v-else-if="subTab === 'auth_mail'" @submit.prevent="saveSettings()" class="space-y-5">
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 space-y-4">
         <h3 class="font-bold text-sm">人机验证码（防脚本批量刷注册 / 刷游客上传）</h3>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs items-center">
@@ -707,7 +730,7 @@ onMounted(() => {
     </form>
 
     <!-- 4. Telegram Bot Configuration -->
-    <form v-else-if="subTab === 'telegram'" @submit.prevent="saveSettings" class="space-y-5 max-w-2xl">
+    <form v-else-if="subTab === 'telegram'" @submit.prevent="saveSettings()" class="space-y-5 max-w-2xl">
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="font-bold text-sm">Telegram 机器人内置长轮询服务</h3>
@@ -722,7 +745,7 @@ onMounted(() => {
         <p class="text-xs text-slate-500 leading-relaxed">
           1. 在 Telegram 找 <code class="font-mono">@BotFather</code> 发送 <code class="font-mono">/newbot</code> 创建一个机器人并获取 Token；<br />
           2. 填入下方并开启开关保存，无需配置任何 Webhook 回调域名，服务会自动建立长连接；<br />
-          3. 请确保在「基础设置」中填写了正确的<b>对外主域名 URL</b>，以便机器人返回完整的论坛外链；<br />
+          3. 请确保在「代理与域名」中填写了正确的<b>站点基址</b>，以便机器人返回完整的论坛外链；<br />
           4. 开启后去顶部导航<b>「API 与分享」</b>生成一次性 <code class="font-mono">/bind</code> 口令发给机器人即可绑定使用。
         </p>
 

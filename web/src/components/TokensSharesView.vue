@@ -5,6 +5,7 @@ import { apiFetch, copyText, formatTime, notify } from '../api'
 
 const props = defineProps({
   user: Object,
+  siteBaseUrl: String,
   canUploadOriginal: Boolean,
   tgBotEnabled: Boolean,
   tgBotUsername: String
@@ -16,7 +17,6 @@ const shares = ref([])
 const tokenName = ref('')
 const newlyCreated = ref(null)
 const tgBindInfo = ref(null) // { command, bot_username }
-const originURL = window.location.origin
 
 const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
 
@@ -96,7 +96,7 @@ function downloadSXCU() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `${window.location.hostname}.sxcu`
+  a.download = `${props.siteBaseUrl ? new URL(props.siteBaseUrl).hostname : 'img-lite'}.sxcu`
   a.click()
   URL.revokeObjectURL(url)
 }
@@ -228,12 +228,12 @@ onMounted(loadAll)
             <span>客户端 API 密钥（兼容兰空 Lsky Pro v2 / PicList / ShareX）</span>
           </h2>
           <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            原生兼容兰空 v2 标准接口 <code class="font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">{{ originURL }}/api/v1/upload</code>，PicList / PicGo 选 Lsky Pro 插件即插即用
+            原生兼容兰空 v2 标准接口 <code class="font-mono break-all px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">{{ siteBaseUrl }}/api/v1/upload</code>，PicList / PicGo 选 Lsky Pro 插件即插即用
           </p>
         </div>
 
         <form @submit.prevent="createToken" class="flex items-center gap-2">
-          <input v-model="tokenName" placeholder="备注名称（如：家里台式机）" class="px-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 w-44" />
+          <input v-model="tokenName" placeholder="备注名称（如：家里台式机）" class="px-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 min-w-0 w-44" />
           <button type="submit" class="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1 shrink-0">
             <Plus class="w-3.5 h-3.5" /> 生成新 Token
           </button>
@@ -244,9 +244,10 @@ onMounted(loadAll)
       <div v-if="newlyCreated" class="p-4 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/70 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="text-xs font-semibold text-indigo-800 dark:text-indigo-200">请妥善保存新生成的密钥（关闭页面后不再显示明文）：</span>
-          <button @click="downloadSXCU" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5">
+          <button v-if="newlyCreated.sxcu" @click="downloadSXCU" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5">
             <Download class="w-3.5 h-3.5" /> 一键下载 ShareX (.sxcu) 配置文件
           </button>
+          <span v-else class="text-xs">未确定主站地址，无法导出 ShareX 配置。请联系管理员设置站点基址。</span>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
@@ -270,7 +271,7 @@ onMounted(loadAll)
           </div>
         </div>
         <div class="text-[11px] text-slate-500 dark:text-slate-400">
-          PicList 填写提示：版本选 <b>V2</b>，Server 填 <code class="font-mono">{{ originURL }}</code>（末尾不带斜杠），Auth Token 填 <code class="font-mono">Bearer 你的密钥</code>，Strategy ID 留空或填 <code class="font-mono">1</code>。
+          PicList 填写提示：版本选 <b>V2</b>，Server 填 <code class="font-mono break-all">{{ siteBaseUrl || '请先配置站点基址' }}</code>（末尾不带斜杠），Auth Token 填 <code class="font-mono">Bearer 你的密钥</code>，Strategy ID 留空或填 <code class="font-mono">1</code>。
         </div>
       </div>
 
@@ -336,10 +337,10 @@ onMounted(loadAll)
               <td class="py-2.5 text-slate-500">{{ sh.views }} 次</td>
               <td class="py-2.5 text-slate-500">{{ sh.expires_at ? formatTime(sh.expires_at) : '永久有效' }}</td>
               <td class="py-2.5 text-right space-x-3">
-                <button @click="copyText(`${originURL}/s/${sh.code}`, '已复制分享链接')" class="text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1">
+                <button @click="copyText(`${siteBaseUrl}/s/${sh.code}`, '已复制分享链接')" class="text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1">
                   <Copy class="w-3 h-3" /> 复制链接
                 </button>
-                <a :href="`/s/${sh.code}`" target="_blank" class="text-slate-500 hover:text-indigo-500 inline-flex items-center gap-0.5">
+                <a :href="`${siteBaseUrl}/s/${sh.code}`" target="_blank" rel="noopener noreferrer" class="text-slate-500 hover:text-indigo-500 inline-flex items-center gap-0.5">
                   <ExternalLink class="w-3 h-3" /> 预览
                 </a>
                 <button @click="removeShare(sh.id)" class="text-rose-500 hover:underline inline-flex items-center gap-0.5">

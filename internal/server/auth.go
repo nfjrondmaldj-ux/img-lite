@@ -19,23 +19,30 @@ import (
 	"sync"
 	"time"
 
+	"img-lite/internal/clientip"
 	"img-lite/internal/db"
 	"img-lite/internal/model"
 	"img-lite/internal/security"
+	"img-lite/internal/siteurl"
 	"img-lite/internal/storage"
 	"img-lite/internal/tgbot"
 )
 
 type Server struct {
-	store      *db.Store
-	webFS      fs.FS
-	captcha    *security.CaptchaManager
-	emailCodes *security.EmailCodeManager
-	tgBot      *tgbot.Manager
-	rateMu     sync.Mutex
-	loginFail  map[string][]int64
-	uploadOnce sync.Once
-	uploadGate *imageAdmission
+	settingsMu  sync.Mutex // serialize settings read-modify-write in this instance
+	instanceID  string
+	proxyOnce   sync.Once
+	resolver    *clientip.Resolver
+	proxyUpdate sync.Mutex
+	store       *db.Store
+	webFS       fs.FS
+	captcha     *security.CaptchaManager
+	emailCodes  *security.EmailCodeManager
+	tgBot       *tgbot.Manager
+	rateMu      sync.Mutex
+	loginFail   map[string][]int64
+	uploadOnce  sync.Once
+	uploadGate  *imageAdmission
 }
 
 func New(store *db.Store, webFS fs.FS) *Server {
@@ -53,7 +60,7 @@ func New(store *db.Store, webFS fs.FS) *Server {
 			if wantOriginal && CanUploadOriginal(u, s.store.GetSettings()) {
 				convertWebP = false
 			}
-			base := strings.TrimRight(strings.TrimSpace(s.store.GetSettings().SiteURL), "/")
+			base, _ := siteurl.Normalize(s.store.GetSettings().SiteURL)
 			return s.HandleBytesUpload(ctx, base, "telegram", u, filename, raw, UploadOverrides{
 				AlbumID:     albumID,
 				Visibility:  "public",
@@ -148,7 +155,7 @@ func isIPBlocked(ip, blockedList string) bool {
 		if rule == "" {
 			continue
 		}
-		if rule == ip {
+		if rule == ip || (parsedIP != nil && parsedIP.Equal(net.ParseIP(rule))) {
 			return true
 		}
 		if parsedIP != nil && strings.Contains(rule, "/") {
@@ -193,45 +200,6 @@ func writeAppErr(w http.ResponseWriter, status int, msg string) {
 	})
 }
 
-func clientIP(r *http.Request) string {
-	for _, hdr := range []string{"CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"} {
-		v := strings.TrimSpace(r.Header.Get(hdr))
-		if v != "" {
-			if idx := strings.IndexByte(v, ','); idx > 0 {
-				v = strings.TrimSpace(v[:idx])
-			}
-			return v
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func (s *Server) baseURL(r *http.Request) string {
-	cfg := s.store.GetSettings()
-	if u := strings.TrimRight(strings.TrimSpace(cfg.SiteURL), "/"); u != "" {
-		return u
-	}
-	if r == nil {
-		return ""
-	}
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
-		if r.TLS != nil {
-			proto = "https"
-		} else {
-			proto = "http"
-		}
-	}
-	if idx := strings.IndexByte(proto, ','); idx > 0 {
-		proto = strings.TrimSpace(proto[:idx])
-	}
-	return fmt.Sprintf("%s://%s", proto, r.Host)
-}
-
 func (s *Server) signPayload(payload string) string {
 	mac := hmac.New(sha256.New, []byte(s.store.Boot().SecretKey))
 	mac.Write([]byte(payload))
@@ -260,7 +228,7 @@ func (s *Server) verifyPayload(token string) (string, bool) {
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, userID int64) {
 	exp := time.Now().Add(30 * 24 * time.Hour).Unix()
 	token := s.signPayload(fmt.Sprintf("uid:%d:%d", userID, exp))
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	secure := s.network(r).secure
 	http.SetCookie(w, &http.Cookie{
 		Name:     "imglite_sess",
 		Value:    token,
@@ -318,7 +286,7 @@ func (s *Server) currentUser(r *http.Request) *model.User {
 func (s *Server) setShareUnlockCookie(w http.ResponseWriter, r *http.Request, code string, albumID int64) {
 	exp := time.Now().Add(24 * time.Hour).Unix()
 	tok := s.signPayload(fmt.Sprintf("share:%s:%d:%d", code, albumID, exp))
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	secure := s.network(r).secure
 	http.SetCookie(w, &http.Cookie{
 		Name:     "imglite_sh_" + code,
 		Value:    tok,
