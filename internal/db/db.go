@@ -348,6 +348,12 @@ func (s *Store) GetSettings() model.SystemSettings {
 	return cfg
 }
 
+// Only the persisted resource field is decoded independently of site settings.
+type persistedSettings struct {
+	*model.SystemSettings
+	Resources json.RawMessage `json:"image_resources,omitempty"`
+}
+
 // ReadSettings distinguishes a new installation from unreadable settings.
 // Never persist a fallback snapshot over an existing configuration.
 func (s *Store) ReadSettings() (model.SystemSettings, error) {
@@ -358,8 +364,25 @@ func (s *Store) ReadSettings() (model.SystemSettings, error) {
 		return cfg, err
 	}
 	if err == nil {
-		if err = json.Unmarshal([]byte(raw), &cfg); err != nil {
+		stored := persistedSettings{SystemSettings: &cfg}
+		if err = json.Unmarshal([]byte(raw), &stored); err != nil {
 			return model.DefaultSettings(), err
+		}
+		if stored.Resources != nil {
+			// A missing field is legacy; explicit null or an incomplete zero value is not.
+			var resources struct {
+				model.ImageResources
+				QueueSize *int `json:"queue_size"`
+			}
+			if json.Unmarshal(stored.Resources, &resources) != nil || resources.QueueSize == nil {
+				cfg.InvalidImageResources = stored.Resources
+			} else {
+				resources.ImageResources.QueueSize = *resources.QueueSize
+				cfg.ImageResources = resources.ImageResources
+				if cfg.ImageResources == (model.ImageResources{}) {
+					cfg.InvalidImageResources = stored.Resources
+				}
+			}
 		}
 	}
 	if cfg.PathTemplate == "" {
@@ -399,9 +422,26 @@ func (s *Store) ReadSettings() (model.SystemSettings, error) {
 }
 
 func (s *Store) SaveSettings(cfg model.SystemSettings) error {
-	raw, err := json.Marshal(cfg)
+	stored := persistedSettings{SystemSettings: &cfg}
+	if cfg.InvalidImageResources == nil && cfg.ImageResources != (model.ImageResources{}) {
+		var err error
+		stored.Resources, err = json.Marshal(cfg.ImageResources)
+		if err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(stored)
 	if err != nil {
 		return err
+	}
+	if bad := cfg.InvalidImageResources; bad != nil {
+		if !json.Valid(bad) {
+			return fmt.Errorf("invalid raw image resource JSON")
+		}
+		// Marshal would compact RawMessage and escape HTML, changing the repair revision.
+		raw = append(raw[:len(raw)-1], `,"image_resources":`...)
+		raw = append(raw, bad...)
+		raw = append(raw, '}')
 	}
 	now := time.Now().Unix()
 	if s.Driver() == "mysql" {

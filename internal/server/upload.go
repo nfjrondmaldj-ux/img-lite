@@ -36,6 +36,7 @@ func imageUploadStatus(err error) int {
 }
 
 type UploadOverrides struct {
+	progress    func(string)
 	StrategyID  int64
 	AlbumID     int64
 	Visibility  string // "public" or "private"
@@ -204,26 +205,29 @@ func (s *Server) handleCoreUpload(ctx context.Context, r *http.Request, u *model
 	}
 	defer f.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("%w：文件不得超过 %d MiB", imaging.ErrImageLimit, maxBytes>>20)
-	}
-
-	return s.HandleBytesUpload(ctx, s.baseURL(r), ip, u, fh.Filename, raw, ov)
+	return s.processUpload(ctx, s.baseURL(r), ip, u, fh.Filename, nil, f, fh.Size, ov)
 }
 
 func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP string, u *model.User, filename string, raw []byte, ov UploadOverrides) (*model.Image, error) {
+	return s.processUpload(ctx, base, uploaderIP, u, filename, raw, nil, int64(len(raw)), ov)
+}
+
+func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *model.User, filename string, raw []byte, file io.ReadSeeker, size int64, ov UploadOverrides) (*model.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg := s.store.GetSettings()
+	cfg, readErr := s.store.ReadSettings()
+	if readErr != nil {
+		return nil, errImageBusy
+	}
+	resources := imageResources(cfg)
+	if !validResources(resources) {
+		return nil, errImageBusy
+	}
 	if u == nil && !cfg.AllowGuestUpload {
 		return nil, fmt.Errorf("未开启游客上传，请先登录")
 	}
-	if maxBytes := uploadByteLimit(cfg, u); int64(len(raw)) > maxBytes {
+	if maxBytes := uploadByteLimit(cfg, u); size > maxBytes {
 		return nil, fmt.Errorf("%w：文件不得超过 %d MiB", imaging.ErrImageLimit, maxBytes>>20)
 	}
 
@@ -233,7 +237,7 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 			return nil, err
 		}
 		u = current
-		if u.QuotaBytes > 0 && int64(len(raw)) > u.QuotaBytes-u.UsedBytes {
+		if u.QuotaBytes > 0 && size > u.QuotaBytes-u.UsedBytes {
 			return nil, fmt.Errorf("您的存储配额已满，请清理旧图或联系管理员扩容")
 		}
 	}
@@ -294,7 +298,21 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 		wmEnabled = *ov.Watermark
 	}
 
+	limits := imageLimits(resources)
+	// Reject impossible geometry before waiting. Multipart data over 64 KiB
+	// stays on the existing temporary file until we hold the decoder slot.
+	if file != nil {
+		if err := imaging.ValidateHeader(file, int(size), limits); err != nil {
+			return nil, err
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+	} else if err := imaging.ValidateUpload(raw, limits); err != nil {
+		return nil, err
+	}
 	procOpts := imaging.ProcessOptions{
+		Limits:        limits,
 		ConvertToWebP: convertWebP,
 		Quality:       cfg.ImageQuality,
 		Watermark: imaging.WatermarkSpec{
@@ -310,11 +328,17 @@ func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP 
 	}
 
 	proc, err := func() (*imaging.ProcessedResult, error) {
-		release, err := s.admitImage(ctx)
+		release, err := s.imageGate().acquire(ctx, resources, ov.progress)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
+		if file != nil {
+			raw = make([]byte, size)
+			if _, err := io.ReadFull(file, raw); err != nil {
+				return nil, err
+			}
+		}
 		return imaging.ProcessImageContext(ctx, raw, procOpts, inspect)
 	}()
 	if err != nil {

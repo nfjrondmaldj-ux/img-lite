@@ -1,6 +1,10 @@
 package model
 
-import "img-lite/internal/clientip"
+import (
+	"encoding/json"
+
+	"img-lite/internal/clientip"
+)
 
 type BootConfig struct {
 	Driver     string `json:"driver"` // "sqlite" or "mysql"
@@ -13,22 +17,33 @@ type BootConfig struct {
 	SecretKey  string `json:"secret_key"`
 }
 
+type ImageResources struct {
+	Mode        string `json:"mode"`
+	MaxPixels   uint64 `json:"max_pixels"`
+	MaxSide     int    `json:"max_side"`
+	MemoryMiB   int    `json:"memory_mib"`
+	QueueSize   int    `json:"queue_size"`
+	WaitSeconds int    `json:"wait_seconds"`
+}
+
 type SystemSettings struct {
-	Proxy                clientip.Config `json:"proxy"`
-	ImageDomainMode      string          `json:"image_domain_mode"`
-	ImageBaseURL         string          `json:"image_base_url"`
-	SiteName             string          `json:"site_name"`
-	SiteURL              string          `json:"site_url"`
-	AllowGuestUpload     bool            `json:"allow_guest_upload"`
-	AllowRegister        bool            `json:"allow_register"`
-	RequireInvite        bool            `json:"require_invite"`
-	OriginalUploadPolicy string          `json:"original_upload_policy"` // "whitelist", "all_users", "admin_only"
-	DefaultQuotaMB       int64           `json:"default_quota_mb"`
-	MaxUploadSizeMB      int64           `json:"max_upload_size_mb"`
-	PathTemplate         string          `json:"path_template"` // e.g. "{Y}/{m}/{d}/{uniq}"
-	DefaultStrategyID    int64           `json:"default_strategy_id"`
-	ConvertToWebP        bool            `json:"convert_to_webp"`
-	ImageQuality         int             `json:"image_quality"` // 1-100, default 85
+	ImageResources        ImageResources  `json:"image_resources"`
+	InvalidImageResources json.RawMessage `json:"-"`
+	Proxy                 clientip.Config `json:"proxy"`
+	ImageDomainMode       string          `json:"image_domain_mode"`
+	ImageBaseURL          string          `json:"image_base_url"`
+	SiteName              string          `json:"site_name"`
+	SiteURL               string          `json:"site_url"`
+	AllowGuestUpload      bool            `json:"allow_guest_upload"`
+	AllowRegister         bool            `json:"allow_register"`
+	RequireInvite         bool            `json:"require_invite"`
+	OriginalUploadPolicy  string          `json:"original_upload_policy"` // "whitelist", "all_users", "admin_only"
+	DefaultQuotaMB        int64           `json:"default_quota_mb"`
+	MaxUploadSizeMB       int64           `json:"max_upload_size_mb"`
+	PathTemplate          string          `json:"path_template"` // e.g. "{Y}/{m}/{d}/{uniq}"
+	DefaultStrategyID     int64           `json:"default_strategy_id"`
+	ConvertToWebP         bool            `json:"convert_to_webp"`
+	ImageQuality          int             `json:"image_quality"` // 1-100, default 85
 
 	// Watermark
 	WatermarkEnabled  bool   `json:"watermark_enabled"`

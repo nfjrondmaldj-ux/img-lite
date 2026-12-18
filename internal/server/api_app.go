@@ -51,10 +51,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	maxMB := cfg.MaxUploadSizeMB
-	if u == nil && cfg.GuestMaxUploadMB > 0 {
-		maxMB = cfg.GuestMaxUploadMB
-	}
+	maxMB := uploadByteLimit(cfg, u) >> 20
 	tgRunning, tgBotName, _ := s.tgBot.Status()
 
 	writeAppOK(w, map[string]any{
@@ -347,6 +344,8 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	progress := s.imageGate().trackUpload(u, r.Header.Get("X-Upload-Id"))
+	defer progress("")
 	if err := parseImageForm(w, r, uploadByteLimit(cfg, u)); err != nil {
 		writeAppErr(w, imageUploadStatus(err), "上传表单无效或文件过大")
 		return
@@ -388,6 +387,7 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	img, err := s.handleCoreUpload(r.Context(), r, u, fh, UploadOverrides{
+		progress:    progress,
 		StrategyID:  stID,
 		AlbumID:     alID,
 		Visibility:  vis,
@@ -1020,6 +1020,8 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 		writeAppErr(w, 500, "无法读取站点配置")
 		return
 	}
+	cfg.MaxUploadSizeMB = uploadByteLimit(cfg, &model.User{}) >> 20
+	cfg.GuestMaxUploadMB = uploadByteLimit(cfg, nil) >> 20
 	_, hasLogoErr := os.Stat(filepath.Join(s.store.DataDir(), "watermark.png"))
 	tgRunning, tgBotName, tgErr := s.tgBot.Status()
 	writeAppOK(w, map[string]any{
@@ -1057,11 +1059,19 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 		Revision string `json:"network_revision"`
 		Verified bool   `json:"image_domain_verified"`
 	}{SystemSettings: current}
+	// Match GET for legacy limits before applying explicitly submitted values.
+	req.MaxUploadSizeMB = uploadByteLimit(current, &model.User{}) >> 20
+	req.GuestMaxUploadMB = uploadByteLimit(current, nil) >> 20
 	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) || json.Unmarshal(body, &req) != nil {
 		writeAppErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
 	cfg := req.SystemSettings
+	cfg.ImageResources = current.ImageResources
+	if cfg.MaxUploadSizeMB < 1 || cfg.MaxUploadSizeMB > 100 || cfg.GuestMaxUploadMB < 1 || cfg.GuestMaxUploadMB > 100 {
+		writeAppErr(w, 400, "单图大小请设置为 1 至 100 MiB")
+		return
+	}
 	if err := validateNetwork(&cfg); err != nil {
 		writeAppErr(w, http.StatusBadRequest, err.Error())
 		return

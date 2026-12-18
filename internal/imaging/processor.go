@@ -46,6 +46,7 @@ type ProcessOptions struct {
 	ConvertToWebP bool
 	Quality       int
 	Watermark     WatermarkSpec
+	Limits        Limits // The zero value selects DefaultLimits().
 }
 
 type ProcessedResult struct {
@@ -431,11 +432,28 @@ func maxInt(a, b int) int {
 	return b
 }
 
-func resizeMax(src *image.NRGBA, maxDim int) *image.NRGBA {
+// For unmodified JPEGs the only pixel output is a thumbnail. Scale directly
+// from the decoder's planes when x/image has a fast path for the layout.
+func prepareCanvas(src image.Image, format string, orient int, opts ProcessOptions) (image.Image, error) {
+	if y, ok := src.(*image.YCbCr); ok && format == "jpeg" && orient == 1 && !opts.Watermark.Enabled && !opts.ConvertToWebP {
+		switch y.SubsampleRatio {
+		case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422,
+			image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+			return y, nil
+		}
+	}
+	canvas := applyOrientation(src, orient)
+	if err := applyWatermark(canvas, opts.Watermark); err != nil {
+		return nil, err
+	}
+	return canvas, nil
+}
+
+func resizeMax(src image.Image, maxDim int) *image.NRGBA {
 	w := src.Bounds().Dx()
 	h := src.Bounds().Dy()
 	if w <= maxDim && h <= maxDim {
-		return src
+		return toNRGBA(src)
 	}
 	var nw, nh int
 	if w >= h {
@@ -516,55 +534,63 @@ func stripJPEGMetadataLossless(raw []byte) ([]byte, bool) {
 	if len(raw) < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
 		return nil, false
 	}
-	var out bytes.Buffer
-	out.Grow(len(raw))
-	out.WriteByte(0xFF)
-	out.WriteByte(0xD8)
-
-	pos := 2
-	for pos < len(raw) {
-		if raw[pos] != 0xFF {
+	out := make([]byte, 0, len(raw))
+	keep := 0 // Start of the next unchanged span, including entropy-coded bytes.
+	inScan, seenFrame, seenScan := false, false, false
+	for pos := 2; pos < len(raw); {
+		if inScan {
+			i := bytes.IndexByte(raw[pos:], 0xff)
+			if i < 0 {
+				return nil, false
+			}
+			pos += i
+		}
+		if raw[pos] != 0xff {
 			return nil, false
 		}
-		for pos < len(raw) && raw[pos] == 0xFF {
+		for pos < len(raw) && raw[pos] == 0xff {
 			pos++
 		}
-		if pos >= len(raw) {
-			break
+		if pos == len(raw) {
+			return nil, false
 		}
 		marker := raw[pos]
 		pos++
-
-		if marker == 0xD9 { // EOI
-			out.WriteByte(0xFF)
-			out.WriteByte(0xD9)
-			return out.Bytes(), true
+		if inScan && (marker == 0 || marker >= 0xd0 && marker <= 0xd7) {
+			continue // Stuffed byte or restart; preserve the entire span.
 		}
-		if marker == 0xDA { // SOS: everything from SOS marker through EOF is compressed pixel scan data
-			out.WriteByte(0xFF)
-			out.WriteByte(0xDA)
-			out.Write(raw[pos:])
-			return out.Bytes(), true
+		inScan = false
+		if marker == 0xd9 && seenScan {
+			return append(out, raw[keep:pos]...), true
 		}
-		if (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
-			out.WriteByte(0xFF)
-			out.WriteByte(marker)
-			continue
-		}
-		if pos+2 > len(raw) {
+		if len(raw)-pos < 2 {
 			return nil, false
 		}
-		segLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
-		if segLen < 2 || pos+segLen > len(raw) {
+		n := int(binary.BigEndian.Uint16(raw[pos:]))
+		if n < 2 || n > len(raw)-pos {
 			return nil, false
 		}
-		// Drop privacy/metadata segments: APP1 (Exif/GPS/XMP), APP12, APP13 (IPTC), COM
-		if marker != 0xE1 && marker != 0xEC && marker != 0xED && marker != 0xFE {
-			out.WriteByte(0xFF)
-			out.WriteByte(marker)
-			out.Write(raw[pos : pos+segLen])
+		switch marker {
+		case 0xc0, 0xc1, 0xc2:
+			if seenFrame {
+				return nil, false
+			}
+			seenFrame = true
+		case 0xda:
+			if !seenFrame || n < 8 || n > 14 || n != 6+2*int(raw[pos+2]) {
+				return nil, false
+			}
+			inScan, seenScan = true, true
+		case 0xe1, 0xec, 0xed, 0xfe:
+			out = append(out, raw[keep:pos-2]...)
+			keep = pos + n
+		case 0xc4, 0xdb, 0xdd:
+		default:
+			if marker < 0xe0 || marker > 0xef {
+				return nil, false
+			}
 		}
-		pos += segLen
+		pos += n
 	}
 	return nil, false
 }
@@ -640,7 +666,7 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	format, _, preflightErr := preflight(raw, DefaultLimits())
+	format, _, preflightErr := preflight(raw, opts.Limits)
 	if preflightErr != nil {
 		return nil, preflightErr
 	}
@@ -703,8 +729,8 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 		}
 	}
 
-	canvas := applyOrientation(decoded, orient)
-	if err := applyWatermark(canvas, opts.Watermark); err != nil {
+	canvas, err := prepareCanvas(decoded, format, orient, opts)
+	if err != nil {
 		return nil, err
 	}
 
@@ -724,7 +750,7 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 
 	hasCwebp, _ := exec.LookPath("cwebp")
 	if opts.ConvertToWebP && hasCwebp != "" {
-		outBytes, err = encodeWebP(ctx, canvas, opts.Quality)
+		outBytes, err = encodeWebP(ctx, toNRGBA(canvas), opts.Quality)
 		if err != nil {
 			return nil, err
 		}
@@ -762,7 +788,7 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 				err = png.Encode(&buf, canvas)
 				outMime, outExt = "image/png", "png"
 			} else {
-				err = jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 96})
+				err = jpeg.Encode(&buf, toNRGBA(canvas), &jpeg.Options{Quality: 96})
 				outMime, outExt = "image/jpeg", "jpg"
 			}
 			if err != nil {
@@ -780,7 +806,7 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 			outExt = "png"
 		case "webp":
 			if hasCwebp != "" {
-				outBytes, err = encodeWebP(ctx, canvas, maxInt(opts.Quality, 95))
+				outBytes, err = encodeWebP(ctx, toNRGBA(canvas), maxInt(opts.Quality, 95))
 				outMime, outExt = "image/webp", "webp"
 			} else {
 				err = png.Encode(&buf, canvas)

@@ -6,6 +6,7 @@ import {
 } from 'lucide-vue-next'
 import { apiFetch, copyText, formatBytes, formatTime, notify } from '../api'
 import NetworkSettings from './NetworkSettings.vue'
+import ImageResources from './ImageResources.vue'
 
 const emit = defineEmits(['settingsUpdated'])
 const subTab = ref('general')
@@ -99,7 +100,7 @@ async function saveSettings(network = {}) {
   if (saving.value) return
   saving.value = true
   try {
-    const { proxy, site_url, image_base_url, image_domain_mode, image_domain_verified, ...general } = cfg
+    const { proxy, site_url, image_base_url, image_domain_mode, image_domain_verified, image_resources, ...general } = cfg
     const body = { ...(network.proxy ? network : general), network_revision: networkRevision.value }
     const res = await apiFetch('/api/app/admin/settings', { method: 'PUT', body })
     networkRevision.value = res.network_revision
@@ -379,6 +380,9 @@ onMounted(() => {
       <button @click="subTab = 'general'" :class="subTab === 'general' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'" class="px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition">
         <Settings class="w-3.5 h-3.5" /> 基础 · 水印 · 防盗链
       </button>
+      <button @click="subTab = 'resources'" :class="subTab === 'resources' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'" class="px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition">
+        <HardDrive class="w-3.5 h-3.5" /> 图片资源
+      </button>
       <button @click="subTab = 'network'" :class="subTab === 'network' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'" class="px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition">
         <Network class="w-3.5 h-3.5" /> 代理与域名
       </button>
@@ -406,6 +410,8 @@ onMounted(() => {
       :proxy="cfg.proxy" :site-url="cfg.site_url" :image-base-url="cfg.image_base_url" :image-domain-mode="cfg.image_domain_mode"
       @open="subTab = 'network'" @save="saveSettings" />
 
+    <ImageResources v-if="subTab === 'resources'" />
+
     <!-- 1. General / Watermark / Hotlink -->
     <form v-if="subTab === 'general'" @submit.prevent="saveSettings()" class="space-y-5">
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 space-y-4">
@@ -422,7 +428,7 @@ onMounted(() => {
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block text-slate-500 mb-1">登录用户单图上限 (MB)</label>
-              <input v-model.number="cfg.max_upload_size_mb" type="number" min="1" max="500" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
+              <input v-model.number="cfg.max_upload_size_mb" type="number" min="1" max="100" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
             </div>
             <div>
               <label class="block text-slate-500 mb-1">新用户默认配额 (MB)</label>

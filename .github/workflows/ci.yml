@@ -30,7 +30,7 @@ jobs:
         working-directory: web
         run: |
           npm ci --no-audit --no-fund
-          node --test tests/network.test.js
+          node --test tests/*.test.js
           npm run build
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

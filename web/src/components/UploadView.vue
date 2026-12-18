@@ -70,6 +70,53 @@ async function savePrefSilently() {
 
 const doneImages = computed(() => queue.value.filter(x => x.status === 'done' && x.result).map(x => x.result))
 
+const phaseLabels = { receiving: '上传中…', waiting: '排队中…', processing: '处理中…' }
+const polls = new Set()
+let mounted = false
+
+function watchUpload(id, item) {
+  const controller = new AbortController()
+  const { signal } = controller
+  let timer
+  function stop() {
+    clearTimeout(timer)
+    controller.abort()
+    polls.delete(stop)
+  }
+  async function poll() {
+    try {
+      const { state } = await apiFetch(`/api/app/upload-status/${id}`, { signal, cache: 'no-store' })
+      if (!signal.aborted) item.phase = state === 'waiting' || state === 'processing' ? state : 'receiving'
+    } catch (_) {
+      // Status is advisory; only the upload response determines success.
+    }
+    if (!signal.aborted) timer = setTimeout(poll, 2000)
+  }
+  timer = setTimeout(poll, 2000)
+  polls.add(stop)
+  return stop
+}
+
+async function uploadFile(fd, item) {
+  const options = { method: 'POST', body: fd }
+  let stop
+  if (mounted) {
+    try {
+      const bytes = crypto.getRandomValues(new Uint8Array(16))
+      const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+      stop = watchUpload(id, item)
+      options.headers = { 'X-Upload-Id': id }
+    } catch (_) {
+      // Status is optional; send the same upload without an ID.
+    }
+  }
+  try {
+    return await apiFetch('/api/app/upload', options)
+  } finally {
+    stop?.()
+  }
+}
+
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []).filter(f => f && f.type.startsWith('image/'))
   if (!files.length) {
@@ -83,6 +130,7 @@ async function handleFiles(fileList) {
       name: file.name || `paste-${Date.now()}.png`,
       size: file.size,
       status: 'uploading',
+      phase: 'receiving',
       error: '',
       result: null
     })
@@ -102,7 +150,7 @@ async function handleFiles(fileList) {
     }
 
     try {
-      const res = await apiFetch('/api/app/upload', { method: 'POST', body: fd })
+      const res = await uploadFile(fd, item)
       item.status = 'done'
       item.result = res
       batchResults.push(res)
@@ -167,10 +215,13 @@ function savedBadge(img) {
 }
 
 onMounted(() => {
+  mounted = true
   loadAlbums()
   window.addEventListener('paste', onPaste)
 })
 onUnmounted(() => {
+  mounted = false
+  for (const stop of polls) stop()
   window.removeEventListener('paste', onPaste)
 })
 </script>
@@ -290,7 +341,7 @@ onUnmounted(() => {
           <div class="min-w-0 flex-1 space-y-1.5">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-semibold truncate" :title="item.name">{{ item.name }}</span>
-              <span v-if="item.status === 'uploading'" class="text-[11px] text-indigo-500 font-medium shrink-0">处理上传中...</span>
+              <span v-if="item.status === 'uploading'" class="text-[11px] text-indigo-500 font-medium shrink-0" aria-live="polite">{{ phaseLabels[item.phase] }}</span>
               <span v-else-if="item.status === 'error'" class="text-[11px] text-rose-500 truncate">{{ item.error }}</span>
               <span v-else-if="item.result" class="text-[11px] text-slate-500 shrink-0 inline-flex items-center gap-1">
                 <CheckCircle2 class="w-3.5 h-3.5 text-emerald-500" />

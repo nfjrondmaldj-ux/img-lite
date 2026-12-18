@@ -19,7 +19,8 @@ type imageAdmission struct {
 	inflight    chan struct{}
 	storing     chan struct{}
 	active      chan struct{}
-	wait        time.Duration
+	admission   sync.Mutex
+	states      sync.Map
 }
 
 func (s *Server) imageGate() *imageAdmission {
@@ -28,8 +29,8 @@ func (s *Server) imageGate() *imageAdmission {
 			receiving: make(chan struct{}, 3),
 			inflight:  make(chan struct{}, 3),
 			active:    make(chan struct{}, 1),
-			wait:      2 * time.Second,
-			storing:   make(chan struct{}, 3),
+
+			storing: make(chan struct{}, 3),
 		}
 	})
 	return s.uploadGate
@@ -50,16 +51,33 @@ func tryImageIO(ctx context.Context, slots chan struct{}) (func(), error) {
 }
 
 func (s *Server) admitImage(ctx context.Context) (func(), error) {
-	g := s.imageGate()
+	cfg, err := s.store.ReadSettings()
+	if err != nil {
+		return nil, errImageBusy
+	}
+	return s.imageGate().acquire(ctx, imageResources(cfg), nil)
+}
+
+func (g *imageAdmission) acquire(ctx context.Context, c model.ImageResources, progress func(string)) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	select {
-	case g.inflight <- struct{}{}:
-	default:
+	if !validResources(c) {
 		return nil, errImageBusy
 	}
-	queueCtx, cancel := context.WithTimeout(ctx, g.wait)
+	// Keep one gate across live configuration changes. Existing waiters
+	// keep their deadlines; a smaller queue takes effect on new requests.
+	g.admission.Lock()
+	if len(g.inflight) >= 1+c.QueueSize {
+		g.admission.Unlock()
+		return nil, errImageBusy
+	}
+	g.inflight <- struct{}{}
+	g.admission.Unlock()
+	if progress != nil {
+		progress("waiting")
+	}
+	queueCtx, cancel := context.WithTimeout(ctx, time.Duration(c.WaitSeconds)*time.Second)
 	defer cancel()
 	select {
 	case g.active <- struct{}{}:
@@ -70,6 +88,9 @@ func (s *Server) admitImage(ctx context.Context) (func(), error) {
 				return nil, err
 			}
 			return nil, errImageBusy
+		}
+		if progress != nil {
+			progress("processing")
 		}
 		return func() { <-g.active; <-g.inflight }, nil
 	case <-queueCtx.Done():

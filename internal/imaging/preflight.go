@@ -54,10 +54,35 @@ func inspectGeometry(w, h, rawBytes int, limits Limits) error {
 	return nil
 }
 
+// GIF decoding retains all frames. Larger static upload budgets must not
+// increase either the canvas or the cumulative cost of an animation.
+func (l Limits) forGIF() Limits {
+	d := DefaultLimits()
+	l.MaxSide = min(l.MaxSide, d.MaxSide)
+	l.MaxPixels = min(l.MaxPixels, d.MaxPixels)
+	l.MaxMemory = min(l.MaxMemory, d.MaxMemory)
+	l.MaxGIFFrames = min(l.MaxGIFFrames, d.MaxGIFFrames)
+	l.MaxGIFWork = min(l.MaxGIFWork, d.MaxGIFWork)
+	return l
+}
+
+// ValidateUpload checks the format and resource budgets without decoding pixels.
+// A zero Limits value selects DefaultLimits().
+func ValidateUpload(raw []byte, limits Limits) error {
+	_, _, err := preflight(raw, limits)
+	return err
+}
+
 func preflight(raw []byte, limits Limits) (string, image.Config, error) {
+	if limits == (Limits{}) {
+		limits = DefaultLimits()
+	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || detectFormat(raw) != format || format == "" {
 		return "", image.Config{}, ErrImageFormat
+	}
+	if format == "gif" {
+		limits = limits.forGIF()
 	}
 	if err := inspectGeometry(cfg.Width, cfg.Height, len(raw), limits); err != nil {
 		return "", image.Config{}, err
