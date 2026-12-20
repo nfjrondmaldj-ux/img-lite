@@ -79,7 +79,7 @@ func TestCutoverRequiresTwoLiveExits(t *testing.T) {
 	}
 	cfg := s.store.GetSettings()
 	cfg.SiteURL = "https://app.example.org"
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	call(b, body, 400)

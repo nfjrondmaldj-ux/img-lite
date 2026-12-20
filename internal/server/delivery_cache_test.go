@@ -117,7 +117,7 @@ func TestDeliveryHotlinkAndFallback(t *testing.T) {
 	cfg := s.store.GetSettings()
 	cfg.HotlinkMode = "whitelist"
 	cfg.HotlinkDomains = "allowed.test"
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	h := s.Handler()

@@ -22,7 +22,7 @@ func TestImageDomainLifecycle(t *testing.T) {
 	cfg := s.store.GetSettings()
 	cfg.SiteURL = main
 	cfg.ImageBaseURL = media
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	cookies := httptest.NewRecorder()

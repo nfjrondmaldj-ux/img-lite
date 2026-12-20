@@ -76,7 +76,7 @@ func (s *Server) handleImageResources(w http.ResponseWriter, r *http.Request) {
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
 	}
-	cfg, err := s.store.ReadSettings()
+	cfg, snapshot, err := s.store.ReadSettingsForUpdate(r.Context())
 	if err != nil {
 		writeAppErr(w, 500, "无法读取站点配置")
 		return
@@ -94,8 +94,8 @@ func (s *Server) handleImageResources(w http.ResponseWriter, r *http.Request) {
 		c = req.Config
 		cfg.ImageResources = c
 		cfg.InvalidImageResources = nil
-		if err := s.store.SaveSettings(cfg); err != nil {
-			writeAppErr(w, 500, "保存图片处理配置失败")
+		if err := s.store.SaveSettingsAsAdmin(r.Context(), snapshot, cfg, admin.ID); err != nil {
+			writeSettingsSaveError(w, err)
 			return
 		}
 		revision = resourceRevision(c)

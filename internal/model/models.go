@@ -92,8 +92,30 @@ type SystemSettings struct {
 	SMTPTLSMode         string `json:"smtp_tls_mode"` // "ssl" (465) or "starttls" (587/25)
 
 	// Telegram Bot
-	TGBotEnabled bool   `json:"tg_bot_enabled"`
-	TGBotToken   string `json:"tg_bot_token"`
+	TGBotEnabled        bool   `json:"tg_bot_enabled"`
+	TGBotToken          string `json:"tg_bot_token"`
+	TGBotWriteEpoch     string `json:"tg_bot_write_epoch,omitempty"` // internal; changes only with the Bot configuration
+	TGAdminEnabled      bool   `json:"tg_admin_enabled"`
+	TGAdminEpoch        string `json:"tg_admin_epoch,omitempty"` // server-managed; rotates on policy changes
+	TGAdminWriteEnabled bool   `json:"tg_admin_write_enabled"`
+	TGAdminWriteEpoch   string `json:"tg_admin_write_epoch,omitempty"` // invalidates pending confirmations
+}
+
+func (cfg SystemSettings) AllowsOriginal(u *User) bool {
+	if u == nil {
+		return false
+	}
+	if u.Role == "admin" {
+		return true
+	}
+	switch cfg.OriginalUploadPolicy {
+	case "all_users":
+		return true
+	case "admin_only":
+		return false
+	default: // whitelist
+		return u.AllowOriginal
+	}
 }
 
 const DefaultAIModPrompt = `你是一个严格的图床内容安全审核员。请检查图片是否包含以下违规内容：

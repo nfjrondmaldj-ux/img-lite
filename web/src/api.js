@@ -31,20 +31,23 @@ export async function apiFetch(url, options = {}) {
   const resp = await fetch(url, opts)
   const data = await resp.json().catch(() => ({}))
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.message || `请求失败 (HTTP ${resp.status})`)
+    const err = new Error(data.message || `请求失败 (HTTP ${resp.status})`)
+    err.status = resp.status
+    throw err
   }
   return data.data
 }
 
-export async function copyText(text, label = '已复制到剪贴板') {
-  if (!text) return false
+export async function copyText(text, label = '已复制到剪贴板', current = () => true) {
+  if (!text || !current()) return false
   try {
     if (navigator.clipboard && window.isSecureContext) {
       await navigator.clipboard.writeText(text)
-      if (label) notify(label, 'success')
+      if (label && current()) notify(label, 'success')
       return true
     }
   } catch (_) {}
+  if (!current()) return false
   try {
     const ta = document.createElement('textarea')
     ta.value = text

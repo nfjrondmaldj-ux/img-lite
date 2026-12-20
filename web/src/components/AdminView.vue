@@ -73,11 +73,18 @@ const cfg = reactive({
   smtp_tls_mode: 'ssl',
 
   tg_bot_enabled: false,
-  tg_bot_token: ''
+  tg_bot_token: '',
+  tg_admin_enabled: false,
+  tg_admin_epoch: '',
+  tg_admin_write_enabled: false,
+  tg_admin_write_epoch: ''
 })
 
 const hasWatermarkLogo = ref(false)
 const tgStatus = reactive({ running: false, bot_username: '', last_error: '' })
+const tgAdminCode = ref('')
+const tgAdminBusy = ref(false)
+const tgAdminWriteAck = ref(false)
 const testingAI = ref(false)
 const testingSMTP = ref(false)
 const smtpTestRecipient = ref('')
@@ -95,13 +102,28 @@ async function loadSettings() {
   }
 }
 
+const settingsTabFields = {
+  general: ['site_name', 'path_template', 'max_upload_size_mb', 'default_quota_mb', 'original_upload_policy',
+    'allow_guest_upload', 'allow_register', 'require_invite', 'convert_to_webp', 'image_quality',
+    'watermark_enabled', 'watermark_type', 'watermark_text', 'watermark_position', 'watermark_opacity',
+    'watermark_size', 'watermark_color', 'hotlink_mode', 'hotlink_allow_empty', 'hotlink_domains'],
+  moderation: ['guest_max_upload_mb', 'guest_per_min_limit', 'guest_per_day_limit', 'guest_expire_days', 'blocked_ips',
+    'block_qrcode_scope', 'ai_mod_scope', 'ai_mod_endpoint', 'ai_mod_api_key', 'ai_mod_model', 'ai_mod_prompt', 'ai_mod_fail_open'],
+  auth_mail: ['captcha_provider', 'captcha_on_register', 'captcha_on_guest_upload', 'turnstile_site_key', 'turnstile_secret_key',
+    'email_verify_required', 'email_allowed_domains', 'smtp_host', 'smtp_port', 'smtp_user', 'smtp_pass', 'smtp_from', 'smtp_tls_mode'],
+  telegram: ['tg_bot_enabled', 'tg_bot_token']
+}
+
 async function saveSettings(network = {}) {
   if (!settingsReady.value) return notify('请等待设置加载完成，加载失败请刷新页面', 'error')
-  if (saving.value) return
+  if (saving.value || tgAdminBusy.value) return
   saving.value = true
   try {
-    const { proxy, site_url, image_base_url, image_domain_mode, image_domain_verified, image_resources, ...general } = cfg
-    const body = { ...(network.proxy ? network : general), network_revision: networkRevision.value }
+    const tab = subTab.value
+    const keys = settingsTabFields[tab] || []
+    const fields = network.proxy ? network : Object.fromEntries(keys.map(key => [key, cfg[key]]))
+    if (!network.proxy && tab === 'telegram') fields.tg_bot_revision = cfg.tg_admin_epoch || ''
+    const body = { ...fields, network_revision: networkRevision.value }
     const res = await apiFetch('/api/app/admin/settings', { method: 'PUT', body })
     networkRevision.value = res.network_revision
     if (network.proxy) {
@@ -110,7 +132,17 @@ async function saveSettings(network = {}) {
         proxy: saved.proxy, site_url: saved.site_url, image_base_url: saved.image_base_url,
         image_domain_mode: saved.image_domain_mode || 'off'
       })
-    } else Object.assign(cfg, res.settings)
+    } else {
+      for (const key of keys) {
+        if (Object.hasOwn(res.settings, key) && cfg[key] === fields[key]) cfg[key] = res.settings[key]
+      }
+      if (tab === 'telegram') {
+        for (const key of ['tg_admin_enabled', 'tg_admin_epoch', 'tg_admin_write_enabled', 'tg_admin_write_epoch']) {
+          if (Object.hasOwn(res.settings, key)) cfg[key] = res.settings[key]
+        }
+        tgAdminWriteAck.value = false
+      }
+    }
     if (res.tg_status) Object.assign(tgStatus, res.tg_status)
     notify(network.proxy ? '代理与域名已保存，请重新核对真实 IP' : '配置已保存并立即生效')
     emit('settingsUpdated')
@@ -118,6 +150,50 @@ async function saveSettings(network = {}) {
     notify(e.message, 'error')
   } finally {
     saving.value = false
+  }
+}
+
+async function setTGAdminEnabled(enabled) {
+  return saveTGAdminPolicy({ enabled, revision: cfg.tg_admin_epoch || '' },
+    enabled ? '管理入口已开启，请单独确认本人绑定' : '管理入口和旧按钮均已停用')
+}
+
+async function setTGAdminWriteEnabled(enabled) {
+  if (!cfg.tg_admin_enabled || (enabled && !tgAdminWriteAck.value)) return
+  return saveTGAdminPolicy({ write_enabled: enabled, revision: cfg.tg_admin_write_epoch || '' },
+    enabled ? '普通账号写操作已开启，每次仍需私聊确认' : '写操作已关闭，未确认的预览已失效')
+}
+
+async function saveTGAdminPolicy(body, message) {
+  if (tgAdminBusy.value || saving.value || !settingsReady.value) return
+  tgAdminBusy.value = true
+  try {
+    const res = await apiFetch('/api/app/admin/tg/policy', { method: 'PUT', body })
+    cfg.tg_admin_enabled = res.enabled
+    cfg.tg_admin_epoch = res.revision
+    cfg.tg_admin_write_enabled = res.write_enabled
+    cfg.tg_admin_write_epoch = res.write_revision
+    if ('enabled' in body) tgAdminCode.value = ''
+    notify(message)
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    tgAdminWriteAck.value = false
+    tgAdminBusy.value = false
+  }
+}
+
+async function confirmTGAdmin() {
+  if (tgAdminBusy.value || saving.value || !tgAdminCode.value.trim()) return
+  tgAdminBusy.value = true
+  try {
+    await apiFetch('/api/app/admin/tg/confirm', { method: 'POST', body: { code: tgAdminCode.value.trim() } })
+    notify('本人绑定已确认，请在机器人私聊发送 /admin')
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    tgAdminCode.value = ''
+    tgAdminBusy.value = false
   }
 }
 
@@ -262,6 +338,8 @@ const invites = ref([])
 const newUser = reactive({ username: '', email: '', password: '', role: 'user', quota_mb: 2048, allow_original: false })
 const editUserModal = ref(false)
 const editUserForm = reactive({ id: 0, username: '', role: 'user', status: 'active', quota_mb: 2048, allow_original: false, new_password: '' })
+let editUserOriginal = null
+const editableUserFields = ['role', 'status', 'quota_mb']
 const invForm = reactive({ quota_mb: 2048, max_uses: 1, expire_days: 7 })
 
 async function loadUsersInvites() {
@@ -297,20 +375,48 @@ function openEditUser(u) {
     role: u.role,
     status: u.status,
     quota_mb: Math.round((u.quota_bytes || 0) / 1048576),
-    allow_original: !!u.allow_original,
+    allow_original: u.original_granted ?? (u.role !== 'admin' && !!u.allow_original),
     new_password: ''
   })
+  editUserOriginal = { revision: u.revision, allow_original: editUserForm.allow_original }
+  for (const key of editableUserFields) editUserOriginal[key] = editUserForm[key]
   editUserModal.value = true
 }
 
 async function saveEditUser() {
+  if (!editUserOriginal || typeof editUserOriginal.revision !== 'string') {
+    notify('缺少账号修订号，请刷新后重试', 'error')
+    editUserModal.value = false
+    await loadUsersInvites()
+    return
+  }
+  const body = { revision: editUserOriginal.revision }
+  for (const key of editableUserFields) {
+    if (editUserForm[key] !== editUserOriginal[key]) body[key] = editUserForm[key]
+  }
+  // Only submit the visible grant. On demotion commit the displayed choice
+  // even if it matches the previous stored value.
+  if (editUserForm.role === 'user' && (editUserOriginal.role === 'admin' || editUserForm.allow_original !== editUserOriginal.allow_original)) {
+    body.allow_original = editUserForm.allow_original
+  }
+  if (editUserForm.new_password.trim()) body.new_password = editUserForm.new_password
+  if (Object.keys(body).length === 1) {
+    editUserModal.value = false
+    return
+  }
   try {
-    await apiFetch(`/api/app/admin/users/${editUserForm.id}`, { method: 'PUT', body: editUserForm })
+    await apiFetch(`/api/app/admin/users/${editUserForm.id}`, { method: 'PUT', body })
     notify('用户信息已更新')
     editUserModal.value = false
-    loadUsersInvites()
+    editUserForm.new_password = ''
+    await loadUsersInvites()
   } catch (e) {
     notify(e.message, 'error')
+    if (e.status === 409) {
+      editUserModal.value = false
+      editUserForm.new_password = ''
+      await loadUsersInvites()
+    }
   }
 }
 
@@ -352,11 +458,11 @@ async function loadDBInfo() {
 }
 
 async function runMySQLMigration() {
-  if (!confirm('确认将当前 SQLite 的全部表数据无损迁移至目标 MySQL 并热切换数据库引擎吗？（迁移前建议先下载一次快照备份）')) return
+  if (!confirm('请确认已备份、停止其他实例和外部写入，目标 MySQL 数据库为空。字段不兼容时会中止切换。继续迁移吗？')) return
   migrating.value = true
   try {
     await apiFetch('/api/app/admin/migrate-mysql', { method: 'POST', body: mysqlForm })
-    notify('已成功无损热迁移并切换至 MySQL 引擎！')
+    notify('已迁移并切换到 MySQL。')
     await loadDBInfo()
   } catch (e) {
     notify(e.message, 'error')
@@ -774,9 +880,35 @@ onMounted(() => {
           </div>
         </div>
 
-        <button type="submit" class="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20">
+        <button type="submit" :disabled="tgAdminBusy || saving" class="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 disabled:opacity-50">
           保存并热应用机器人配置
         </button>
+        <section class="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3 text-xs">
+          <h4 class="font-bold">Telegram 站点管理</h4>
+          <p class="text-slate-500">默认关闭。开启后，先完成普通 Telegram 绑定，再在本人私聊发送 <code>/adminbind</code>，将口令填在下方。不要转发口令。服务重启后需重新确认。</p>
+          <button type="button" :disabled="tgAdminBusy || saving || !settingsReady" class="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 disabled:opacity-50" @click="setTGAdminEnabled(!cfg.tg_admin_enabled)">
+            {{ cfg.tg_admin_enabled ? '关闭管理入口' : '开启管理入口' }}
+          </button>
+          <div v-if="cfg.tg_admin_enabled" class="flex flex-wrap items-end gap-2">
+            <label class="space-y-1">
+              <span class="block text-slate-500">本人私聊的确认口令</span>
+              <input v-model="tgAdminCode" type="password" maxlength="26" autocomplete="off" class="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2" @keydown.enter.prevent="confirmTGAdmin" />
+            </label>
+            <button type="button" :disabled="tgAdminBusy || saving || !tgAdminCode.trim()" class="rounded-lg bg-indigo-600 text-white px-3 py-2 disabled:opacity-50" @click="confirmTGAdmin">确认本人绑定</button>
+          </div>
+          <div v-if="cfg.tg_admin_enabled" class="space-y-2 rounded-lg border border-slate-200 dark:border-slate-700 p-3">
+            <p class="font-semibold">{{ cfg.tg_admin_write_enabled ? '普通账号写操作已开启' : '当前为只读' }}</p>
+            <p class="text-slate-500">写操作默认关闭，只能停用、恢复普通账号或调整有限配额。每次都要在私聊核对预览并于 60 秒内确认。停用不撤回历史公开链接。</p>
+            <p v-if="cfg.tg_admin_write_enabled" class="text-slate-500">先用 <code>/user</code> 查账号 ID，再用 <code>/adminwrite</code> 查看用法。关闭后，未确认的预览立即失效。</p>
+            <label v-else class="flex items-center gap-2">
+              <input v-model="tgAdminWriteAck" type="checkbox" :disabled="tgAdminBusy || saving || !settingsReady" class="accent-indigo-600" />
+              <span>我了解停用与配额调整的影响</span>
+            </label>
+            <button type="button" :disabled="tgAdminBusy || saving || !settingsReady || (!cfg.tg_admin_write_enabled && !tgAdminWriteAck)" class="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 disabled:opacity-50" @click="setTGAdminWriteEnabled(!cfg.tg_admin_write_enabled)">
+              {{ cfg.tg_admin_write_enabled ? '关闭写操作' : '开启普通账号写操作' }}
+            </button>
+          </div>
+        </section>
       </div>
     </form>
 
@@ -983,7 +1115,7 @@ onMounted(() => {
           </select>
           <label class="inline-flex items-center gap-1.5 cursor-pointer px-1">
             <input type="checkbox" v-model="newUser.allow_original" class="accent-indigo-600" />
-            <span>允许原图</span>
+            <span title="管理员的原图权限由角色提供；此勾选是独立的个人授权，白名单模式下降为普通用户时仍适用。">授予个人原图权限</span>
           </label>
           <button type="submit" class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium">创建账号</button>
         </form>
@@ -1097,6 +1229,7 @@ onMounted(() => {
             <input type="checkbox" v-model="editUserForm.allow_original" class="accent-indigo-600" />
             <span>允许该用户取消压缩上传无损原图</span>
           </label>
+          <p v-if="editUserOriginal.role === 'admin' && editUserForm.role === 'user'" class="text-amber-700 dark:text-amber-300">降级前请核对个人原图授权。旧版可能曾自动保存该授权，系统不会代为撤销。</p>
           <div>
             <label class="block text-slate-500 mb-1">重置密码（留空则不修改密码）</label>
             <input v-model="editUserForm.new_password" type="password" placeholder="留空不修改" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
@@ -1126,18 +1259,19 @@ onMounted(() => {
         </div>
 
         <a href="/api/app/admin/backup" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0 shadow-sm">
-          <Download class="w-4 h-4" /> 一键下载数据库与配置快照备份 (.zip)
+          <Download class="w-4 h-4" /> {{ dbInfo.driver === 'sqlite' ? '下载 SQLite 快照与元数据 (.zip)' : '下载元数据 (.zip)' }}
         </a>
       </div>
+      <p class="text-xs text-slate-500">ZIP 不含上传图片、外部存储对象或 boot.json，也不是全站恢复点。SQLite 快照含敏感配置，请妥善保管；MySQL 须另做一致性数据库备份。</p>
 
       <div v-if="dbInfo.driver === 'sqlite'" class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 space-y-4 max-w-2xl">
         <div>
           <h3 class="font-bold text-sm flex items-center gap-2">
             <RefreshCw class="w-4 h-4 text-indigo-500" />
-            <span>从 SQLite 一键无损在线热迁移至 MySQL</span>
+            <span>从 SQLite 迁移至 MySQL</span>
           </h3>
           <p class="text-xs text-slate-500 mt-1">
-            无需停机、历史论坛外链 100% 保持原样：系统会自动在目标空 MySQL 数据库建表、在单个事务中完整复制全部 8 张表数据并保留原主键 ID，校验无误后立即热切换连接。
+            请先备份并停止其他实例和外部写入。迁移需要独占 SQLite，目标 MySQL 数据库必须为空。迁移会保留原主键 ID，核对用户名和图片路径；字段过长时会中止切换。
           </p>
         </div>
 

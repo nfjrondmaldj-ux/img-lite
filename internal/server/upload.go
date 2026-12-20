@@ -30,12 +30,15 @@ func imageUploadStatus(err error) int {
 		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, errImageBusy), errors.Is(err, context.DeadlineExceeded):
 		return http.StatusServiceUnavailable
+	case errors.Is(err, db.ErrOriginalPermissionChanged):
+		return http.StatusForbidden
 	default:
 		return http.StatusBadRequest
 	}
 }
 
 type UploadOverrides struct {
+	tgAccount   *db.TGAccount // internal; required for Bot uploads
 	progress    func(string)
 	StrategyID  int64
 	AlbumID     int64
@@ -45,20 +48,7 @@ type UploadOverrides struct {
 }
 
 func CanUploadOriginal(u *model.User, cfg model.SystemSettings) bool {
-	if u == nil {
-		return false
-	}
-	if u.Role == "admin" {
-		return true
-	}
-	switch cfg.OriginalUploadPolicy {
-	case "all_users":
-		return true
-	case "admin_only":
-		return false
-	default: // "whitelist"
-		return u.AllowOriginal
-	}
+	return cfg.AllowsOriginal(u)
 }
 
 func shouldModerate(scope string, u *model.User) bool {
@@ -157,7 +147,7 @@ func (s *Server) checkGuestLimit(ip string, cfg model.SystemSettings) error {
 	return nil
 }
 
-func (s *Server) commitUpload(ctx context.Context, img *model.Image) error {
+func (s *Server) commitUpload(ctx context.Context, img *model.Image, original bool) error {
 	if img.UserID == 0 {
 		// Recheck and insert under one short per-instance lock; never hold it across storage I/O.
 		gate := s.imageGate()
@@ -175,7 +165,7 @@ func (s *Server) commitUpload(ctx context.Context, img *model.Image) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.store.InsertImageContext(ctx, img)
+	return s.store.InsertUploadImage(ctx, img, original)
 }
 
 func (s *Server) handleCoreUpload(ctx context.Context, r *http.Request, u *model.User, fh *multipart.FileHeader, ov UploadOverrides) (*model.Image, error) {
@@ -209,7 +199,11 @@ func (s *Server) handleCoreUpload(ctx context.Context, r *http.Request, u *model
 }
 
 func (s *Server) HandleBytesUpload(ctx context.Context, base string, uploaderIP string, u *model.User, filename string, raw []byte, ov UploadOverrides) (*model.Image, error) {
-	return s.processUpload(ctx, base, uploaderIP, u, filename, raw, nil, int64(len(raw)), ov)
+	img, err := s.processUpload(ctx, base, uploaderIP, u, filename, raw, nil, int64(len(raw)), ov)
+	if err != nil {
+		s.observeImageUploadFailure(err)
+	}
+	return img, err
 }
 
 func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *model.User, filename string, raw []byte, file io.ReadSeeker, size int64, ov UploadOverrides) (*model.Image, error) {
@@ -227,6 +221,9 @@ func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *
 	if u == nil && !cfg.AllowGuestUpload {
 		return nil, fmt.Errorf("未开启游客上传，请先登录")
 	}
+	if u == nil && ov.Visibility == "private" {
+		return nil, fmt.Errorf("游客仅可上传公开图片，请登录后上传私有图片")
+	}
 	if maxBytes := uploadByteLimit(cfg, u); size > maxBytes {
 		return nil, fmt.Errorf("%w：文件不得超过 %d MiB", imaging.ErrImageLimit, maxBytes>>20)
 	}
@@ -235,6 +232,9 @@ func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *
 		current, err := s.store.GetUserByID(u.ID)
 		if err != nil {
 			return nil, err
+		}
+		if current.Status != "active" {
+			return nil, fmt.Errorf("账号不可用")
 		}
 		u = current
 		if u.QuotaBytes > 0 && size > u.QuotaBytes-u.UsedBytes {
@@ -432,7 +432,13 @@ func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *
 		CreatedAt:       now.Unix(),
 	}
 
-	if err := s.commitUpload(ctx, img); err != nil {
+	var commitErr error
+	if ov.tgAccount != nil {
+		commitErr = s.store.InsertTGImage(ctx, img, *ov.tgAccount, !convertWebP)
+	} else {
+		commitErr = s.commitUpload(ctx, img, !convertWebP)
+	}
+	if err := commitErr; err != nil {
 		if errors.Is(err, db.ErrImageCommitUnknown) {
 			return nil, err
 		}
@@ -452,6 +458,14 @@ func (s *Server) DeleteImagesAndFiles(ctx context.Context, keys []string, u *mod
 	if err != nil {
 		return 0, err
 	}
+	s.cleanupDeletedImages(ctx, targets)
+	return len(targets), nil
+}
+
+func (s *Server) cleanupDeletedImages(ctx context.Context, targets []model.Image) {
+	if len(targets) == 0 {
+		return
+	}
 	s.noteImages("delete", targets)
 	strategies, _ := s.store.ListStrategies(true)
 	stMap := make(map[int64]model.Strategy, len(strategies))
@@ -467,5 +481,4 @@ func (s *Server) DeleteImagesAndFiles(ctx context.Context, keys []string, u *mod
 			}
 		}
 	}
-	return len(targets), nil
 }

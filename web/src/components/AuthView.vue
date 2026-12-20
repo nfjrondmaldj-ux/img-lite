@@ -11,9 +11,10 @@ const props = defineProps({
   captchaProvider: { type: String, default: 'builtin' },
   captchaOnRegister: Boolean,
   turnstileSiteKey: String,
-  emailVerifyRequired: Boolean
+  emailVerifyRequired: Boolean,
+  sessionInvalid: Boolean
 })
-const emit = defineEmits(['authenticated'])
+const emit = defineEmits(['authenticated', 'session-cleared'])
 
 const mode = ref('login') // 'login' | 'register'
 const loading = ref(false)
@@ -37,11 +38,25 @@ onUnmounted(() => {
 })
 
 async function doLogin() {
+  if (loading.value) return
   loading.value = true
   try {
     await apiFetch('/api/app/login', { method: 'POST', body: loginForm })
     notify('登录成功')
     emit('authenticated')
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function clearInvalidSession() {
+  if (!props.sessionInvalid || loading.value) return
+  loading.value = true
+  try {
+    await apiFetch('/api/app/logout', { method: 'POST' })
+    emit('session-cleared')
   } catch (e) {
     notify(e.message, 'error')
   } finally {
@@ -78,6 +93,7 @@ async function sendEmailCode() {
 }
 
 async function doRegister() {
+  if (loading.value) return
   loading.value = true
   try {
     await apiFetch('/api/app/register', {
@@ -107,6 +123,11 @@ async function doRegister() {
         </div>
         <h1 class="text-lg font-bold tracking-tight">{{ siteName || '私有图床' }}</h1>
         <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">私有授权访问 · 请验证身份后继续</p>
+      </div>
+
+      <div v-if="sessionInvalid" role="status" class="mb-4 space-y-2 rounded-xl bg-amber-500/10 p-3 text-xs">
+        <p>当前会话已失效或上传需要登录。请重新登录，或清除失效会话；之前的上传不会重试。</p>
+        <button type="button" :disabled="loading" @click="clearInvalidSession" class="font-medium text-indigo-600 dark:text-indigo-300 disabled:opacity-50">清除失效会话</button>
       </div>
 
       <form v-if="mode === 'login'" @submit.prevent="doLogin" class="space-y-4">

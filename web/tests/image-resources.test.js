@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as flush } from 'node:timers/promises'
-import { createRenderer, createSSRApp, h, ssrContextKey } from 'vue'
+import { createRenderer, createSSRApp, h, ref, ssrContextKey } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { createServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
@@ -145,21 +145,31 @@ test('invalid resources allow saving the unchanged eco fallback with the origina
   assert.equal(view.canSave.value, false)
 })
 
-const renderer = createRenderer({ createElement: () => ({}), insert() {}, remove() {} })
+const renderer = createRenderer({
+  createElement: () => ({}),
+  patchProp() {},
+  insert(node, parent) { node.parent = parent },
+  parentNode: node => node.parent,
+  nextSibling: () => null,
+  remove() {}
+})
 
 function pendingUpload(t, poll) {
   const post = Promise.withResolvers()
   const requests = []
+  const events = []
   t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    if (url === '/api/app/albums') return Response.json({ data: [{ id: 9, name: 'fixture album' }] })
     requests.push({ url, ...opts })
     if (opts.method === 'POST') return post.promise
+    if (opts.method === 'PUT') return Response.json({ ok: false, message: 'fixture save failed' }, { status: 500 })
     return Response.json({ data: await poll() })
   })
   const file = new File(['image'], 'test.png', { type: 'image/png' })
   let finished
   return {
-    requests, post, finished: () => finished,
-    async render({ mounted = true, unmounted = false } = {}) {
+    requests, post, events, finished: () => finished,
+    async render({ mounted = true, unmounted = false, user = null, files = [file], props = {}, startImmediately = true } = {}) {
       const { default: component } = await vite.ssrLoadModule('/src/components/UploadView.vue')
       t.mock.timers.enable({ apis: ['setTimeout'] })
       const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -167,16 +177,26 @@ function pendingUpload(t, poll) {
       let state
       const start = () => {
         state.opts.auto_copy = false
-        finished = state.handleFiles([file])
+        finished = state.handleFiles(files)
       }
-      const app = renderer.createApp({
+      const child = {
         ...component,
         setup(props, context) {
           state = component.setup(props, context)
           if (!mounted) start()
           return () => h('div')
         }
-      })
+      }
+      const app = renderer.createApp({ render: () => h(child, {
+        ...props,
+        user: user?.value ?? null,
+        onSessionInvalid: () => events.push('session-invalid'),
+        onUploaded: () => events.push('uploaded')
+      }) })
+      this.unmount = () => {
+        app.unmount()
+        unmounted = true
+      }
       app.provide(ssrContextKey, {})
       t.after(() => {
         if (!unmounted) app.unmount()
@@ -184,8 +204,8 @@ function pendingUpload(t, poll) {
         else delete globalThis.window
       })
       app.mount({})
-      if (unmounted) app.unmount()
-      if (mounted) start()
+      if (unmounted) this.unmount()
+      if (mounted && startImmediately) start()
       return state
     }
   }
@@ -201,6 +221,7 @@ test('upload sends a random ID, polls only while pending and tolerates status er
   const [request] = upload.requests
   assert.equal(request.url, '/api/app/upload')
   const id = request.headers['X-Upload-Id']
+  assert.equal(request.headers['X-Upload-Owner'], 'guest')
   assert.match(id, /^[0-9a-f]{32}$/)
   assert.equal(request.body.get('file').name, 'test.png')
   assert.equal(request.body.get('convert_webp'), 'true')
@@ -224,7 +245,16 @@ test('upload sends a random ID, polls only while pending and tolerates status er
   assert.equal(upload.requests.length, 6)
 })
 
-for (const step of ['getRandomValues', 'AbortController', 'not mounted', 'unmounted']) {
+test('the same intended owner is sent with every file in a batch', async t => {
+  const upload = pendingUpload(t, () => ({ state: 'processing' }))
+  const files = ['one.png', 'two.png'].map(name => new File(['image'], name, { type: 'image/png' }))
+  await upload.render({ user: ref({ id: 42 }), files })
+  upload.post.resolve({ ok: true, json: async () => ({ data: { id: 5 } }) })
+  await upload.finished()
+  assert.deepEqual(upload.requests.filter(r => r.method === 'POST').map(r => r.headers['X-Upload-Owner']), ['42', '42'])
+})
+
+for (const step of ['getRandomValues', 'AbortController']) {
   test(`upload sends one ordinary POST without status (${step})`, async t => {
     if (step === 'getRandomValues') {
       t.mock.method(crypto, step, () => { throw new Error('unavailable') })
@@ -232,7 +262,7 @@ for (const step of ['getRandomValues', 'AbortController', 'not mounted', 'unmoun
       t.mock.method(globalThis, step, function () { throw new Error('unavailable') })
     }
     const upload = pendingUpload(t, () => { throw new Error('unexpected poll') })
-    const view = await upload.render({ mounted: step !== 'not mounted', unmounted: step === 'unmounted' })
+    const view = await upload.render()
     assert.equal(upload.requests.length, 1)
     const [request] = upload.requests
     assert.equal(request.method, 'POST')
@@ -243,6 +273,16 @@ for (const step of ['getRandomValues', 'AbortController', 'not mounted', 'unmoun
     t.mock.timers.tick(30000)
     assert.equal(upload.requests.length, 1)
     assert.equal(view.queue.value[0].status, 'done')
+  })
+}
+
+for (const [label, lifecycle] of [['before mount', { mounted: false }], ['after unmount', { unmounted: true }]]) {
+  test(`upload does not dispatch ${label}`, async t => {
+    const upload = pendingUpload(t, () => { throw new Error('unexpected poll') })
+    const view = await upload.render(lifecycle)
+    await upload.finished()
+    assert.equal(upload.requests.length, 0)
+    assert.equal(view.queue.value.length, 0)
   })
 }
 
@@ -261,4 +301,169 @@ test('failed POST stops an outstanding status request without overlapping polls'
   assert.equal(upload.requests.length, 2)
   assert.equal(view.queue.value[0].status, 'error')
   assert.equal(view.queue.value[0].error, 'queue full')
+})
+
+for (const [change, nextUser] of [['logout', null], ['switch account', { id: 2 }], ['unmount', null]]) {
+  test(`upload discards stale batch work on ${change}`, async t => {
+    const { ref, nextTick } = await import('vue')
+    const user = ref({ id: 1, default_strategy_id: 3 })
+    const files = ['first.png', 'second.png'].map(name => new File(['fixture'], name, { type: 'image/png' }))
+    const upload = pendingUpload(t, () => ({ state: 'receiving' }))
+    const view = await upload.render({ user, files })
+    assert.equal(upload.requests.length, 1)
+    const initialPost = upload.requests[0]
+    const pending = view.queue.value[0]
+    view.opts.album_id = 9
+    view.opts.visibility = 'private'
+    if (change === 'unmount') upload.unmount()
+    else user.value = nextUser
+    await nextTick()
+    // Model a completion that won the race against client cancellation.
+    upload.post.resolve(Response.json({ data: { id: 42 } }))
+    await upload.finished()
+    assert.equal(upload.requests.length, 1, 'must not dispatch the remaining batch')
+    assert.equal(initialPost.signal?.aborted, true, 'cancel a pending POST when possible')
+    assert.equal(pending.result, null, 'drop the late result')
+    assert.deepEqual(upload.events, [])
+    assert.equal(view.queue.value.length, 0)
+    assert.equal(view.opts.album_id, 0)
+    assert.equal(view.opts.visibility, 'public')
+    if (change !== 'unmount') assert.equal(view.opts.strategy_id, nextUser?.default_strategy_id ?? 0)
+  })
+}
+
+test('an upload 401 invalidates the batch without sending any queued file as a guest', async t => {
+  const { ref } = await import('vue')
+  const user = ref({ id: 1 })
+  const files = ['first.png', 'second.png'].map(name => new File(['fixture'], name, { type: 'image/png' }))
+  const upload = pendingUpload(t, () => { throw new Error('unexpected poll') })
+  const view = await upload.render({ user, files })
+  upload.post.resolve(Response.json({ ok: false, message: '请先登录' }, { status: 401 }))
+  await upload.finished()
+  assert.equal(upload.requests.length, 1)
+  assert.deepEqual(upload.events, ['session-invalid'])
+  assert.equal(view.queue.value.length, 0)
+})
+
+for (const entry of ['select', 'drop', 'paste']) {
+  test(`guest verification accepts at most one file via ${entry}`, async t => {
+    if (entry === 'paste') {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, 'document')
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: { activeElement: null } })
+      t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'document', previous)
+        else delete globalThis.document
+      })
+    }
+    const files = ['first.png', 'second.png'].map(name => new File(['fixture'], name, { type: 'image/png' }))
+    const upload = pendingUpload(t, () => { throw new Error('unexpected poll') })
+    const view = await upload.render({ props: { captchaProvider: 'builtin', captchaOnGuestUpload: true }, startImmediately: false })
+    view.opts.auto_copy = false
+    view.guestCaptchaData.value = { captcha_id: 'fixture', captcha_code: 'F123', turnstile_token: '' }
+    const submit = selected => {
+      if (entry === 'select') return view.handleFiles(selected)
+      if (entry === 'drop') return view.onDrop({ dataTransfer: { files: selected } })
+      return view.onPaste({ preventDefault() {}, clipboardData: { items: selected.map(file => ({ type: file.type, getAsFile: () => file })) } })
+    }
+    submit(files)
+    assert.equal(upload.requests.length, 0, 'reject a multi-image selection without consuming the challenge')
+    submit(files.slice(0, 1))
+    submit(files.slice(1))
+    assert.equal(upload.requests.length, 1, 'do not submit another request while verification is in flight')
+    assert.equal(upload.requests[0].body.get('captcha_id'), 'fixture')
+    upload.post.resolve(Response.json({ data: { id: 42 } }))
+    await flush()
+    submit(files.slice(1))
+    assert.equal(upload.requests.length, 1, 'a consumed challenge must not be reused')
+  })
+}
+
+async function appState(t) {
+  const { default: app } = await vite.ssrLoadModule('/src/App.vue')
+  for (const [key, value] of Object.entries({ localStorage: { getItem: () => null }, document: {}, window: { location: { origin: 'http://fixture.test' } } })) {
+    const prior = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    t.after(() => prior ? Object.defineProperty(globalThis, key, prior) : delete globalThis[key])
+  }
+  let state
+  await renderToString(createSSRApp({
+    setup(props, context) {
+      state = app.setup(props, context)
+      return () => h('div')
+    }
+  }), {})
+  return state
+}
+
+test('late bootstrap keeps preferences confirmed after it started', async t => {
+  const state = await appState(t)
+  const pending = Promise.withResolvers()
+  const original = { id: 1, role: 'admin', default_strategy_id: 1, preferences: { default_format: 'markdown', auto_copy: true } }
+  const updated = { ...original, default_strategy_id: 2, preferences: { default_format: 'url', auto_copy: false } }
+  let boots = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === '/api/app/bootstrap') {
+      const data = ++boots === 1 ? { initialized: true, user: original } : await pending.promise
+      return Response.json({ data })
+    }
+    if (url === '/api/app/profile/preferences') return Response.json({ data: updated })
+    assert.equal(url, '/api/app/stats')
+    return Response.json({ data: {} })
+  })
+  await state.loadBootstrap()
+  const background = state.loadBootstrap(false)
+  await state.saveUploadPreferences({ default_strategy_id: 2, preferences: { default_format: 'url', auto_copy: false } })
+  pending.resolve({ initialized: true, site_name: 'New site settings', user: { ...original, role: 'user', preferences: { ...original.preferences, tg_default_original: true } } })
+  await background
+  assert.equal(state.siteName.value, 'New site settings')
+  assert.equal(state.user.value.role, 'user')
+  assert.equal(state.user.value.default_strategy_id, 2)
+  assert.deepEqual(state.user.value.preferences, { ...updated.preferences, tg_default_original: true })
+})
+
+test('an older bootstrap cannot replace a newer account snapshot', async t => {
+  const state = await appState(t)
+  const old = Promise.withResolvers()
+  let boots = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url !== '/api/app/bootstrap') return Response.json({ data: {} })
+    return Response.json({ data: ++boots === 1 ? await old.promise : { initialized: true, user: { id: 2 } } })
+  })
+  const background = state.loadBootstrap(false)
+  await state.loadBootstrap()
+  old.resolve({ initialized: true, user: { id: 1 } })
+  await background
+  assert.equal(state.user.value.id, 2)
+  assert.equal(state.bootLoading.value, false)
+})
+
+test('upload preferences apply a full save response and restore the saved value on failure', async t => {
+  const { ref } = await import('vue')
+  const user = ref({ id: 1, preferences: { default_format: 'markdown', auto_copy: true } })
+  const upload = pendingUpload(t, () => { throw new Error('unexpected poll') })
+  const saved = { id: 1, default_strategy_id: 4, preferences: { default_format: 'url', auto_copy: true, tg_default_original: false } }
+  const writes = []
+  const savePreferences = async body => {
+    writes.push(body)
+    if (writes.length > 1) throw new Error('fixture save failed')
+    return saved
+  }
+  const view = await upload.render({ user, props: { savePreferences }, startImmediately: false })
+  view.opts.copy_format = 'html'
+  await view.savePref({ preferences: { default_format: 'html' } })
+  assert.deepEqual(writes, [{ preferences: { default_format: 'html' } }])
+  assert.equal(view.opts.copy_format, 'url', 'use the server-confirmed value')
+  assert.equal(view.opts.strategy_id, 0, 'do not overwrite unrelated fields')
+  view.opts.copy_format = 'bbcode'
+  await view.savePref({ preferences: { default_format: 'bbcode' } })
+  assert.equal(view.opts.copy_format, 'url', 'restore the last saved value')
+  const { toastState } = await vite.ssrLoadModule('/src/api.js')
+  assert.ok(toastState.items.some(item => item.type === 'error' && item.msg.includes('fixture save failed')))
+})
+
+test('guest upload cannot choose private visibility', async () => {
+  const guest = await render('UploadView')
+  const member = await render('UploadView', undefined, { user: { id: 8 } })
+  assert.match(guest.html, /<button[^>]+disabled[^>]*>[\s\S]*?游客仅可上传公开图片/)
+  assert.doesNotMatch(member.html, /游客仅可上传公开图片/)
 })

@@ -153,6 +153,7 @@ test('admin forwards saved mode, keeps the revision and isolates general saves',
   assert.deepEqual(puts[0], { ...settings, image_domain_verified: true, network_revision: 'r0' })
   assert.equal(admin.cfg.image_domain_mode, 'active')
   assert.equal(admin.cfg.site_name, 'unsaved')
+  admin.subTab.value = 'general'
   await admin.saveSettings()
   assert.equal(puts[1].site_name, 'unsaved')
   for (const key of [...Object.keys(settings), 'image_domain_verified']) assert.ok(!(key in puts[1]), key)

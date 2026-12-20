@@ -14,7 +14,7 @@ func TestCacheCleanupLog(t *testing.T) {
 	s, u := protectionStore(t)
 	cfg := s.store.GetSettings()
 	cfg.SiteURL = "https://site.example"
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	no := false

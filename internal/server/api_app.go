@@ -4,12 +4,14 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,16 +31,17 @@ import (
 
 // GET /api/app/bootstrap
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	initOK, err := s.store.IsInitialized()
 	if err != nil {
 		writeAppErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	cfg := s.store.GetSettings()
-	u := s.currentUser(r)
+	u, anonymous := s.uploadIdentity(r)
 
 	var pubStrategies []map[string]any
-	if u != nil || cfg.AllowGuestUpload {
+	if u != nil || (anonymous && cfg.AllowGuestUpload) {
 		isAdmin := u != nil && u.Role == "admin"
 		sts, _ := s.store.ListStrategies(isAdmin)
 		for _, st := range sts {
@@ -72,6 +75,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"email_verify_required":   cfg.EmailVerifyRequired,
 		"tg_bot_enabled":          cfg.TGBotEnabled && tgRunning,
 		"tg_bot_username":         tgBotName,
+		"session_invalid":         u == nil && !anonymous,
 		"user":                    u,
 		"strategies":              pubStrategies,
 	})
@@ -79,10 +83,15 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/app/captcha
 func (s *Server) handleGetCaptcha(w http.ResponseWriter, _ *http.Request) {
-	id, svg := s.captcha.GenerateBuiltin()
+	w.Header().Set("Cache-Control", "no-store")
+	id, imageURL := s.captcha.GenerateBuiltin()
+	if id == "" {
+		writeAppErr(w, http.StatusInternalServerError, "无法生成图形验证码，请重试")
+		return
+	}
 	writeAppOK(w, map[string]any{
 		"captcha_id": id,
-		"svg":        svg,
+		"image_url":  imageURL,
 	})
 }
 
@@ -186,7 +195,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := s.store.CreateUser(req.Username, req.Email, string(hash), "admin", 0, true)
+	u, err := s.store.CreateUser(req.Username, req.Email, string(hash), "admin", 0, false)
 	if err != nil {
 		writeAppErr(w, http.StatusBadRequest, "创建管理员失败: "+err.Error())
 		return
@@ -194,7 +203,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	cfg, err := s.store.ReadSettings()
+	cfg, snapshot, err := s.store.ReadSettingsForUpdate(r.Context())
 	if err != nil {
 		writeAppErr(w, 500, "无法读取站点配置")
 		return
@@ -203,7 +212,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		cfg.SiteName = strings.TrimSpace(req.SiteName)
 	}
 	cfg.SiteURL = req.SiteURL
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := s.store.SaveSettings(r.Context(), snapshot, cfg); err != nil {
 		writeAppErr(w, 500, "管理员已创建，站点配置未保存，请登录后重新设置")
 		return
 	}
@@ -332,35 +341,41 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/app/upload
 func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
-	u := s.currentUser(r)
+	u, anonymous := s.uploadIdentity(r)
 	cfg := s.store.GetSettings()
-	if u == nil && !cfg.AllowGuestUpload {
+	if u == nil && (!anonymous || !cfg.AllowGuestUpload) {
 		writeAppErr(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
+	// Optional for older clients. This is an assertion about the owner the
+	// browser selected, never a credential or a way to choose another owner.
+	if values := r.Header.Values("X-Upload-Owner"); len(values) != 0 {
+		owner := "guest"
+		if u != nil {
+			owner = strconv.FormatInt(u.ID, 10)
+		}
+		if len(values) != 1 || values[0] != owner {
+			writeAppErr(w, http.StatusUnauthorized, "登录状态已变化，请刷新后重新选择图片")
+			return
+		}
+	}
 	release, err := tryImageIO(r.Context(), s.imageGate().receiving)
 	if err != nil {
-		writeAppErr(w, imageUploadStatus(err), err.Error())
+		writeAppErr(w, s.observeImageUploadFailure(err), err.Error())
 		return
 	}
 	defer release()
 	progress := s.imageGate().trackUpload(u, r.Header.Get("X-Upload-Id"))
 	defer progress("")
 	if err := parseImageForm(w, r, uploadByteLimit(cfg, u)); err != nil {
-		writeAppErr(w, imageUploadStatus(err), "上传表单无效或文件过大")
+		writeAppErr(w, s.observeImageUploadFailure(err), "上传表单无效或文件过大")
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
 
-	if u == nil && cfg.CaptchaOnGuestUpload {
-		if err := s.verifyCaptchaIfNeeded(
-			r.Context(), cfg, true,
-			r.FormValue("captcha_id"), r.FormValue("captcha_code"), r.FormValue("turnstile_token"),
-			s.network(r).client.IP,
-		); err != nil {
-			writeAppErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	if err := s.verifyGuestUpload(r, cfg, u); err != nil {
+		writeAppErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	fh := firstImageFile(r)
@@ -395,7 +410,7 @@ func (s *Server) handleAppUpload(w http.ResponseWriter, r *http.Request) {
 		Watermark:   wmPtr,
 	})
 	if err != nil {
-		writeAppErr(w, imageUploadStatus(err), err.Error())
+		writeAppErr(w, s.observeImageUploadFailure(err), err.Error())
 		return
 	}
 	writeAppOK(w, img)
@@ -789,7 +804,11 @@ func (s *Server) handleCreateTGBindCode(w http.ResponseWriter, r *http.Request) 
 		writeAppErr(w, http.StatusBadRequest, msg)
 		return
 	}
-	code := s.tgBot.CreateBindCode(u.ID)
+	code := s.tgBot.CreateBindCode(r.Context(), u.ID)
+	if code == "" {
+		writeAppErr(w, http.StatusServiceUnavailable, "暂时无法生成绑定口令，请刷新后重试")
+		return
+	}
 	writeAppOK(w, map[string]any{
 		"code":         code,
 		"command":      "/bind " + code,
@@ -884,24 +903,49 @@ func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 
 // User Preferences & Password
 func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	u := s.currentUser(r)
 	if u == nil {
 		writeAppErr(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
 	var req struct {
-		Preferences       model.UserPreferences `json:"preferences"`
-		DefaultStrategyID int64                 `json:"default_strategy_id"`
+		Preferences struct {
+			DefaultFormat *string `json:"default_format"`
+			AutoCopy      *bool   `json:"auto_copy"`
+			Theme         *string `json:"theme"`
+		} `json:"preferences"`
+		DefaultStrategyID *int64 `json:"default_strategy_id"`
+		TGDefaultOriginal *bool  `json:"tg_default_original"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeAppErr(w, http.StatusBadRequest, "参数格式错误")
 		return
 	}
-	if err := s.store.UpdateUserPreferences(u.ID, req.Preferences, req.DefaultStrategyID); err != nil {
-		writeAppErr(w, http.StatusInternalServerError, err.Error())
+	patch := make(map[string]any)
+	if req.Preferences.DefaultFormat != nil {
+		patch["default_format"] = *req.Preferences.DefaultFormat
+	}
+	if req.Preferences.AutoCopy != nil {
+		patch["auto_copy"] = *req.Preferences.AutoCopy
+	}
+	if req.Preferences.Theme != nil {
+		patch["theme"] = *req.Preferences.Theme
+	}
+	// Old upload forms resent the whole nested preferences object. Only an
+	// explicit mode choice may update this separate field.
+	if req.TGDefaultOriginal != nil {
+		patch["tg_default_original"] = *req.TGDefaultOriginal
+	}
+	if err := s.store.UpdateUserPreferences(r.Context(), u.ID, patch, req.DefaultStrategyID); err != nil {
+		writeAppErr(w, http.StatusInternalServerError, "无法保存偏好")
 		return
 	}
-	updated, _ := s.store.GetUserByID(u.ID)
+	updated, err := s.store.GetUserByID(u.ID)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, "无法确认已保存的偏好，请刷新核对")
+		return
+	}
 	writeAppOK(w, updated)
 }
 
@@ -991,7 +1035,7 @@ func (s *Server) handleAdminBlockIP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	cfg, err := s.store.ReadSettings()
+	cfg, snapshot, err := s.store.ReadSettingsForUpdate(r.Context())
 	if err != nil {
 		writeAppErr(w, 500, "无法读取站点配置")
 		return
@@ -1002,8 +1046,8 @@ func (s *Server) handleAdminBlockIP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			cfg.BlockedIPs = strings.TrimSpace(cfg.BlockedIPs) + "\n" + ip
 		}
-		if err := s.store.SaveSettings(cfg); err != nil {
-			writeAppErr(w, http.StatusInternalServerError, err.Error())
+		if err := s.store.SaveSettings(r.Context(), snapshot, cfg); err != nil {
+			writeSettingsSaveError(w, err)
 			return
 		}
 	}
@@ -1037,7 +1081,8 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request) {
-	if s.requireAdmin(w, r) == nil {
+	actor := s.requireAdmin(w, r)
+	if actor == nil {
 		return
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -1048,7 +1093,7 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	current, err := s.store.ReadSettings()
+	current, snapshot, err := s.store.ReadSettingsForUpdate(r.Context())
 	if err != nil {
 		writeAppErr(w, 500, "无法读取站点配置")
 		return
@@ -1056,8 +1101,9 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	// Decode into the current snapshot so partial saves cannot erase trust.
 	req := struct {
 		model.SystemSettings
-		Revision string `json:"network_revision"`
-		Verified bool   `json:"image_domain_verified"`
+		Revision    string  `json:"network_revision"`
+		Verified    bool    `json:"image_domain_verified"`
+		BotRevision *string `json:"tg_bot_revision"`
 	}{SystemSettings: current}
 	// Match GET for legacy limits before applying explicitly submitted values.
 	req.MaxUploadSizeMB = uploadByteLimit(current, &model.User{}) >> 20
@@ -1068,6 +1114,12 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	}
 	cfg := req.SystemSettings
 	cfg.ImageResources = current.ImageResources
+	if (req.BotRevision != nil && *req.BotRevision != current.TGAdminEpoch) ||
+		(req.BotRevision == nil && botConfigChanged(current, cfg)) {
+		writeAppErr(w, 409, "机器人配置已变化或缺少版本号，请刷新页面后重新核对")
+		return
+	}
+	preserveTGAdminPolicy(current, &cfg)
 	if cfg.MaxUploadSizeMB < 1 || cfg.MaxUploadSizeMB > 100 || cfg.GuestMaxUploadMB < 1 || cfg.GuestMaxUploadMB > 100 {
 		writeAppErr(w, 400, "单图大小请设置为 1 至 100 MiB")
 		return
@@ -1090,14 +1142,16 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 		writeAppErr(w, http.StatusConflict, "代理或域名设置已变化或缺少版本号，请刷新页面后重新核对")
 		return
 	}
-	if err := s.store.SaveSettings(cfg); err != nil {
-		writeAppErr(w, http.StatusInternalServerError, err.Error())
+	if err := s.store.SaveSettingsAsAdmin(r.Context(), snapshot, cfg, actor.ID); err != nil {
+		writeSettingsSaveError(w, err)
 		return
 	}
-	s.tgBot.SyncConfig(cfg.TGBotEnabled, cfg.TGBotToken)
-	// Give getMe ~400ms so UI gets fresh bot username immediately
-	if cfg.TGBotEnabled && strings.TrimSpace(cfg.TGBotToken) != "" {
-		time.Sleep(450 * time.Millisecond)
+	if req.BotRevision != nil {
+		s.tgBot.SyncConfig(cfg.TGBotEnabled, cfg.TGBotToken)
+		// Give getMe ~400ms so UI gets fresh bot username immediately.
+		if cfg.TGBotEnabled && strings.TrimSpace(cfg.TGBotToken) != "" {
+			time.Sleep(450 * time.Millisecond)
+		}
 	}
 	tgRunning, tgBotName, tgErr := s.tgBot.Status()
 	writeAppOK(w, map[string]any{
@@ -1109,6 +1163,18 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 			"last_error":   tgErr,
 		},
 	})
+}
+
+func writeSettingsSaveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, db.ErrSettingsAdminRequired) {
+		writeAppErr(w, 403, "需要当前管理员权限")
+		return
+	}
+	if errors.Is(err, db.ErrSettingsChanged) {
+		writeAppErr(w, 409, "站点配置已变化，请刷新后重新核对")
+		return
+	}
+	writeAppErr(w, 500, "暂时无法保存站点配置")
 }
 
 // POST /api/app/admin/test-smtp
@@ -1294,10 +1360,11 @@ func (s *Server) handleAdminDeleteStrategy(w http.ResponseWriter, r *http.Reques
 
 // Admin Users & Invites
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if s.requireAdmin(w, r) == nil {
 		return
 	}
-	list, err := s.store.ListUsers()
+	list, err := s.store.ListAdminUsers()
 	if err != nil {
 		writeAppErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1338,43 +1405,72 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	adm := s.requireAdmin(w, r)
 	if adm == nil {
 		return
 	}
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	var req struct {
-		Role          string `json:"role"`
-		Status        string `json:"status"`
-		QuotaMB       int64  `json:"quota_mb"`
-		AllowOriginal bool   `json:"allow_original"`
-		NewPassword   string `json:"new_password"`
+		Revision      *int64  `json:"revision,string"`
+		Role          *string `json:"role"`
+		Status        *string `json:"status"`
+		QuotaMB       *int64  `json:"quota_mb"`
+		AllowOriginal *bool   `json:"allow_original"`
+		NewPassword   string  `json:"new_password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err != nil || id <= 0 || json.NewDecoder(r.Body).Decode(&req) != nil {
 		writeAppErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if id == adm.ID && (req.Role != "admin" || req.Status != "active") {
+	const refresh = "账号资料已变更或修订号缺失，请刷新后重新编辑"
+	if req.Revision == nil || *req.Revision < 0 {
+		writeAppErr(w, http.StatusConflict, refresh)
+		return
+	}
+	if (req.Role != nil && *req.Role != "admin" && *req.Role != "user") ||
+		(req.Status != nil && *req.Status != "active" && *req.Status != "disabled") {
+		writeAppErr(w, http.StatusBadRequest, "账号角色或状态无效")
+		return
+	}
+	if id == adm.ID && ((req.Role != nil && *req.Role != "admin") || (req.Status != nil && *req.Status != "active")) {
 		writeAppErr(w, http.StatusBadRequest, "不能降级或停用当前登录的管理员自身账号")
 		return
 	}
-	if req.Role != "admin" {
-		req.Role = "user"
-	}
-	if req.Status != "disabled" {
-		req.Status = "active"
-	}
-	var newHash string
-	if pw := strings.TrimSpace(req.NewPassword); pw != "" {
-		if len(pw) < 6 {
-			writeAppErr(w, http.StatusBadRequest, "重置密码至少需要 6 位")
+	changes := db.AdminUserChanges{Role: req.Role, Status: req.Status, AllowOriginal: req.AllowOriginal}
+	if req.QuotaMB != nil {
+		if *req.QuotaMB < 0 || *req.QuotaMB > math.MaxInt64>>20 {
+			writeAppErr(w, http.StatusBadRequest, "账号配额超出范围")
 			return
 		}
-		h, _ := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
-		newHash = string(h)
+		quota := *req.QuotaMB << 20
+		changes.QuotaBytes = &quota
 	}
-	if err := s.store.AdminUpdateUser(id, req.Role, req.Status, req.QuotaMB*1024*1024, req.AllowOriginal, newHash); err != nil {
-		writeAppErr(w, http.StatusInternalServerError, err.Error())
+	if pw := strings.TrimSpace(req.NewPassword); pw != "" {
+		if len(pw) < 6 || len(pw) > 72 {
+			writeAppErr(w, http.StatusBadRequest, "重置密码长度须为 6 至 72 字节")
+			return
+		}
+		h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+		if err != nil {
+			writeAppErr(w, http.StatusInternalServerError, "无法更新密码")
+			return
+		}
+		changes.PasswordHash = string(h)
+	}
+	if changes.Role == nil && changes.Status == nil && changes.QuotaBytes == nil && changes.AllowOriginal == nil && changes.PasswordHash == "" {
+		writeAppErr(w, http.StatusBadRequest, "未提供要修改的字段")
+		return
+	}
+	if err := s.store.UpdateAdminUser(r.Context(), adm.ID, id, *req.Revision, changes); err != nil {
+		switch {
+		case errors.Is(err, db.ErrAdminUserConflict):
+			writeAppErr(w, http.StatusConflict, refresh)
+		case errors.Is(err, db.ErrSettingsAdminRequired):
+			writeAppErr(w, http.StatusForbidden, "管理员权限已变更")
+		default:
+			writeAppErr(w, http.StatusInternalServerError, "无法更新账号")
+		}
 		return
 	}
 	writeAppOK(w, map[string]any{})
@@ -1493,66 +1589,91 @@ func (s *Server) handleAdminMigrateMySQL(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if s.requireAdmin(w, r) == nil {
 		return
 	}
-
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-
-	redactedCfg := s.store.GetSettings()
-	redactedCfg.AIModAPIKey = ""
-	redactedCfg.TurnstileSecretKey = ""
-	redactedCfg.SMTPPass = ""
-	redactedCfg.TGBotToken = ""
-
-	dump := map[string]any{
-		"exported_at": time.Now().Format(time.RFC3339),
-		"driver":      s.store.Driver(),
-		"settings":    redactedCfg,
+	dir, err := os.MkdirTemp("", "img-lite-backup-")
+	const failure = "无法生成完整导出，请检查数据库和磁盘空间后重试"
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, failure)
+		return
 	}
-	if users, err := s.store.ListUsers(); err == nil {
-		dump["users"] = users
+	defer os.RemoveAll(dir)
+	archivePath := filepath.Join(dir, "export.zip")
+	archive, err := os.OpenFile(archivePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, failure)
+		return
 	}
-	if sts, err := s.store.ListStrategies(true); err == nil {
-		for i := range sts {
-			sts[i].Config.SecretKey = ""
-			sts[i].Config.SFTPPassword = ""
-			sts[i].Config.SFTPPrivateKey = ""
-			sts[i].Config.WebDAVPassword = ""
-		}
-		dump["strategies"] = sts
+	zw := zip.NewWriter(archive)
+	driver, writeErr := s.writeBackupArchive(r, zw, filepath.Join(dir, "img-lite.sqlite.db"))
+	zipErr, fileErr := zw.Close(), archive.Close()
+	if writeErr != nil || zipErr != nil || fileErr != nil {
+		writeAppErr(w, http.StatusInternalServerError, failure)
+		return
 	}
-	if imgs, _, err := s.store.ListImages(db.ImageFilter{Scope: "all", Page: 1, PerPage: 100000}); err == nil {
-		dump["images"] = imgs
+	complete, err := os.Open(archivePath)
+	if err != nil {
+		writeAppErr(w, http.StatusInternalServerError, failure)
+		return
 	}
-	if jf, err := zw.Create("metadata_snapshot.json"); err == nil {
-		raw, _ := json.MarshalIndent(dump, "", "  ")
-		_, _ = jf.Write(raw)
+	defer complete.Close()
+	kind := "metadata"
+	if driver == "sqlite" {
+		kind = "sqlite-export"
 	}
-
-	if s.store.Driver() == "sqlite" {
-		snapPath := filepath.Join(os.TempDir(), fmt.Sprintf("img_lite_snap_%d.db", time.Now().UnixNano()))
-		defer os.Remove(snapPath)
-		if _, err := s.store.DB().Exec(fmt.Sprintf("VACUUM INTO '%s'", filepath.ToSlash(snapPath))); err == nil {
-			if rawDB, err := os.ReadFile(snapPath); err == nil {
-				if df, err := zw.Create("img-lite.sqlite.db"); err == nil {
-					_, _ = df.Write(rawDB)
-				}
-			}
-		}
-	}
-
-	wmPath := filepath.Join(s.store.DataDir(), "watermark.png")
-	if rawWM, err := os.ReadFile(wmPath); err == nil {
-		if wf, err := zw.Create("watermark.png"); err == nil {
-			_, _ = wf.Write(rawWM)
-		}
-	}
-
-	_ = zw.Close()
-	filename := fmt.Sprintf("img-lite-backup-%s.zip", time.Now().Format("20060102-150405"))
+	filename := fmt.Sprintf("img-lite-%s-%s.zip", kind, time.Now().UTC().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	_, _ = w.Write(buf.Bytes())
+	http.ServeContent(w, r, filename, time.Time{}, complete)
+}
+
+func (s *Server) writeBackupArchive(r *http.Request, zw *zip.Writer, snapshotPath string) (string, error) {
+	entry, err := zw.Create("metadata_snapshot.json")
+	if err != nil {
+		return "", err
+	}
+	driver, err := s.store.ExportBackupMetadata(r.Context(), snapshotPath, entry)
+	if err != nil {
+		return "", err
+	}
+	add := func(name, path string, optional bool) error {
+		file, err := os.Open(path)
+		if optional && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("invalid export file")
+		}
+		entry, err := zw.Create(name)
+		if err != nil {
+			return err
+		}
+		n, err := io.Copy(entry, file)
+		if err != nil {
+			return err
+		}
+		if n != info.Size() {
+			return errors.New("export file size changed")
+		}
+		return nil
+	}
+	if driver == "sqlite" {
+		if err := add("img-lite.sqlite.db", snapshotPath, false); err != nil {
+			return "", err
+		}
+	}
+	if err := add("watermark.png", filepath.Join(s.store.DataDir(), "watermark.png"), true); err != nil {
+		return "", err
+	}
+	return driver, r.Context().Err()
 }

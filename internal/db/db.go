@@ -1,10 +1,13 @@
 package db
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +16,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 
 	"img-lite/internal/model"
 )
@@ -88,7 +91,41 @@ func BuildMySQLDSN(host string, port int, dbName, user, pass string) string {
 		user, pass, host, port, dbName)
 }
 
+// SQLite can reopen a physical connection after dropping an idle or broken
+// one. Recheck the published backend after entering WAL on every open, not
+// just when the Store starts. A live WAL handle excludes a concurrent cutover.
+type sqliteConnector struct {
+	sqlite             sqlite.Driver
+	dsn, dataDir, path string
+}
+
+func (c *sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := c.sqlite.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	if c.dataDir != "" {
+		var boot model.BootConfig
+		raw, err := os.ReadFile(filepath.Join(c.dataDir, "boot.json"))
+		if err != nil || json.Unmarshal(raw, &boot) != nil || boot.SecretKey == "" ||
+			(boot.Driver != "" && boot.Driver != "sqlite") || (boot.SQLitePath != "" && boot.SQLitePath != c.path) {
+			conn.Close()
+			return nil, errors.New("数据库配置已变更或无法读取，请重启")
+		}
+	}
+	return conn, nil
+}
+
+func (c *sqliteConnector) Driver() driver.Driver { return &c.sqlite }
+
 func OpenRaw(cfg model.BootConfig) (*sql.DB, error) {
+	return openDatabase(cfg, "")
+}
+
+func openDatabase(cfg model.BootConfig, dataDir string) (*sql.DB, error) {
 	if cfg.Driver == "mysql" {
 		dsn := BuildMySQLDSN(cfg.MySQLHost, cfg.MySQLPort, cfg.MySQLDB, cfg.MySQLUser, cfg.MySQLPass)
 		conn, err := sql.Open("mysql", dsn)
@@ -106,10 +143,7 @@ func OpenRaw(cfg model.BootConfig) (*sql.DB, error) {
 	}
 
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(8000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)", filepath.ToSlash(cfg.SQLitePath))
-	conn, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
+	conn := sql.OpenDB(&sqliteConnector{dsn: dsn, dataDir: dataDir, path: cfg.SQLitePath})
 	conn.SetMaxOpenConns(1) // Single writer prevents SQLITE_BUSY under concurrent uploads
 	conn.SetMaxIdleConns(1)
 	if err := conn.Ping(); err != nil {
@@ -119,12 +153,18 @@ func OpenRaw(cfg model.BootConfig) (*sql.DB, error) {
 	return conn, nil
 }
 
+// Older releases could leave references to deleted or reassigned albums.
+const clearStaleTGAlbums = `UPDATE users SET tg_album_id = 0
+    WHERE tg_album_id <> 0 AND NOT EXISTS (
+        SELECT 1 FROM albums WHERE albums.id = users.tg_album_id AND albums.user_id = users.id
+    )`
+
 func NewStore(dataDir string) (*Store, error) {
 	boot, err := LoadOrInitBoot(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := OpenRaw(boot)
+	conn, err := openDatabase(boot, dataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +177,10 @@ func NewStore(dataDir string) (*Store, error) {
 	if err := MigrateSchema(conn, boot.Driver); err != nil {
 		conn.Close()
 		return nil, err
+	}
+	if _, err := conn.Exec(clearStaleTGAlbums); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("清理失效的 Telegram 默认相册失败: %w", err)
 	}
 	if err := s.EnsureDefaultStrategy(); err != nil {
 		conn.Close()
@@ -216,8 +260,21 @@ func MigrateSchema(conn *sql.DB, driver string) error {
 			tg_chat_id BIGINT NOT NULL DEFAULT 0,
 			tg_username VARCHAR(128) NOT NULL DEFAULT '',
 			tg_album_id BIGINT NOT NULL DEFAULT 0,
+			tg_admin_revision BIGINT NOT NULL DEFAULT 0,
+			tg_target_revision BIGINT NOT NULL DEFAULT 0,
 			status VARCHAR(32) NOT NULL DEFAULT 'active',
 			preferences_json TEXT NOT NULL,
+			created_at BIGINT NOT NULL
+		)%s`, autoID, engineSuffix),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS tg_admin_audit (
+			id %s,
+			actor_id BIGINT NOT NULL,
+			target_id BIGINT NOT NULL,
+			action VARCHAR(16) NOT NULL,
+			old_value VARCHAR(32) NOT NULL,
+			new_value VARCHAR(32) NOT NULL,
+			result VARCHAR(16) NOT NULL,
 			created_at BIGINT NOT NULL
 		)%s`, autoID, engineSuffix),
 
@@ -294,6 +351,7 @@ func MigrateSchema(conn *sql.DB, driver string) error {
 		`CREATE INDEX idx_images_user_created ON images(user_id, created_at)`,
 		`CREATE INDEX idx_images_album ON images(album_id)`,
 		`CREATE INDEX idx_albums_user ON albums(user_id)`,
+		`CREATE INDEX idx_users_tg_chat ON users(tg_chat_id)`,
 	}
 	for _, idx := range indexes {
 		_, err := conn.Exec(idx)
@@ -311,6 +369,22 @@ func MigrateSchema(conn *sql.DB, driver string) error {
 	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN tg_chat_id BIGINT NOT NULL DEFAULT 0`)
 	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN tg_username VARCHAR(128) NOT NULL DEFAULT ''`)
 	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN tg_album_id BIGINT NOT NULL DEFAULT 0`)
+	// Do not start with an incomplete authorization schema. A duplicate-column
+	// error is expected for new or already migrated databases.
+	if _, err := conn.Exec(`ALTER TABLE users ADD COLUMN tg_admin_revision BIGINT NOT NULL DEFAULT 0`); err != nil {
+		rows, verifyErr := conn.Query(`SELECT tg_admin_revision FROM users WHERE 1 = 0`)
+		if verifyErr != nil {
+			return fmt.Errorf("Telegram authorization migration: %w", err)
+		}
+		rows.Close()
+	}
+	if _, err := conn.Exec(`ALTER TABLE users ADD COLUMN tg_target_revision BIGINT NOT NULL DEFAULT 0`); err != nil {
+		rows, verifyErr := conn.Query(`SELECT tg_target_revision FROM users WHERE 1 = 0`)
+		if verifyErr != nil {
+			return fmt.Errorf("Telegram target revision migration: %w", err)
+		}
+		rows.Close()
+	}
 	return nil
 }
 
@@ -357,15 +431,46 @@ type persistedSettings struct {
 // ReadSettings distinguishes a new installation from unreadable settings.
 // Never persist a fallback snapshot over an existing configuration.
 func (s *Store) ReadSettings() (model.SystemSettings, error) {
-	cfg := model.DefaultSettings()
-	var raw string
-	err := s.DB().QueryRow(`SELECT v FROM settings WHERE k = 'system'`).Scan(&raw)
+	return s.ReadSettingsContext(context.Background())
+}
+
+func (s *Store) ReadSettingsContext(ctx context.Context) (model.SystemSettings, error) {
+	cfg, _, err := s.ReadSettingsForUpdate(ctx)
+	return cfg, err
+}
+
+var ErrSettingsChanged = errors.New("settings changed since read")
+
+var ErrSettingsAdminRequired = errors.New("current active administrator required")
+
+// SettingsSnapshot is a server-side comparison, never an HTTP revision.
+type SettingsSnapshot struct {
+	conn   *sql.DB
+	raw    string
+	exists bool
+}
+
+func (s *Store) ReadSettingsForUpdate(ctx context.Context) (model.SystemSettings, SettingsSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap := SettingsSnapshot{conn: s.db}
+	err := s.db.QueryRowContext(ctx, `SELECT v FROM settings WHERE k = 'system'`).Scan(&snap.raw)
 	if err != nil && err != sql.ErrNoRows {
-		return cfg, err
+		return model.DefaultSettings(), SettingsSnapshot{}, err
 	}
-	if err == nil {
+	snap.exists = err == nil
+	cfg, err := decodeSettings(snap)
+	if err != nil {
+		return cfg, SettingsSnapshot{}, err
+	}
+	return cfg, snap, nil
+}
+
+func decodeSettings(snap SettingsSnapshot) (model.SystemSettings, error) {
+	cfg := model.DefaultSettings()
+	if snap.exists {
 		stored := persistedSettings{SystemSettings: &cfg}
-		if err = json.Unmarshal([]byte(raw), &stored); err != nil {
+		if err := json.Unmarshal([]byte(snap.raw), &stored); err != nil {
 			return model.DefaultSettings(), err
 		}
 		if stored.Resources != nil {
@@ -421,53 +526,184 @@ func (s *Store) ReadSettings() (model.SystemSettings, error) {
 	return cfg, nil
 }
 
-func (s *Store) SaveSettings(cfg model.SystemSettings) error {
+func encodeSettings(cfg model.SystemSettings) ([]byte, error) {
 	stored := persistedSettings{SystemSettings: &cfg}
 	if cfg.InvalidImageResources == nil && cfg.ImageResources != (model.ImageResources{}) {
 		var err error
 		stored.Resources, err = json.Marshal(cfg.ImageResources)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	raw, err := json.Marshal(stored)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if bad := cfg.InvalidImageResources; bad != nil {
 		if !json.Valid(bad) {
-			return fmt.Errorf("invalid raw image resource JSON")
+			return nil, fmt.Errorf("invalid raw image resource JSON")
 		}
 		// Marshal would compact RawMessage and escape HTML, changing the repair revision.
 		raw = append(raw[:len(raw)-1], `,"image_resources":`...)
 		raw = append(raw, bad...)
 		raw = append(raw, '}')
 	}
-	now := time.Now().Unix()
-	if s.Driver() == "mysql" {
-		_, err = s.DB().Exec(
-			`INSERT INTO settings (k, v, updated_at) VALUES ('system', ?, ?)
-			 ON DUPLICATE KEY UPDATE v = VALUES(v), updated_at = VALUES(updated_at)`,
-			string(raw), now,
-		)
+	return raw, nil
+}
+
+// SaveSettings applies a change only to the exact row on which the caller's
+// validation was based. Competing processes share the database lock, not a
+// server mutex. A stale request is never retried with different settings.
+func (s *Store) SaveSettings(ctx context.Context, snap SettingsSnapshot, cfg model.SystemSettings) error {
+	return s.saveSettings(ctx, snap, cfg, 0)
+}
+
+// SaveSettingsAsAdmin serializes authorization with demotion or disablement
+// across server processes. It acquires the settings lock before the user lock,
+// in the same order as Telegram's account-write transaction.
+func (s *Store) SaveSettingsAsAdmin(ctx context.Context, snap SettingsSnapshot, cfg model.SystemSettings, actorID int64) error {
+	if actorID <= 0 {
+		return ErrSettingsAdminRequired
+	}
+	return s.saveSettings(ctx, snap, cfg, actorID)
+}
+
+func (s *Store) saveSettings(ctx context.Context, snap SettingsSnapshot, cfg model.SystemSettings, actorID int64) error {
+	previous, err := decodeSettings(snap)
+	if err != nil {
 		return err
 	}
-	_, err = s.DB().Exec(
-		`INSERT INTO settings (k, v, updated_at) VALUES ('system', ?, ?)
-		 ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at`,
-		string(raw), now,
-	)
+	// This generation belongs to the settings store. In particular, disabling
+	// and re-enabling the same token cannot revive an in-flight ordinary write.
+	cfg.TGBotWriteEpoch = previous.TGBotWriteEpoch
+	if cfg.TGBotEnabled != previous.TGBotEnabled || strings.TrimSpace(cfg.TGBotToken) != strings.TrimSpace(previous.TGBotToken) {
+		cfg.TGBotWriteEpoch = rand.Text()
+	}
+	raw, err := encodeSettings(cfg)
+	if err != nil {
+		return err
+	}
+	// Pin the settings write to the active database through completion so
+	// migration cannot copy an older policy and then accept this write.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if snap.conn == nil || snap.conn != s.db {
+		return ErrSettingsChanged
+	}
+	var opts *sql.TxOptions
+	lock := ""
+	if s.driver == "mysql" {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+		lock = " FOR UPDATE"
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if s.driver != "mysql" {
+		// Take the SQLite writer lock before reading, even for a missing row.
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET updated_at = updated_at WHERE k = 'system'`); err != nil {
+			return err
+		}
+	}
+	var current string
+	err = tx.QueryRowContext(ctx, `SELECT v FROM settings WHERE k = 'system'`+lock).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if (err == nil) != snap.exists || current != snap.raw {
+		return ErrSettingsChanged
+	}
+	if actorID != 0 {
+		if err := requireActiveAdmin(ctx, tx, lock, actorID); err != nil {
+			return err
+		}
+	}
+	if s.driver == "mysql" {
+		// The preceding SELECT holds the metadata lock. A nontransactional
+		// table cannot promise the same row lock across SELECT and UPDATE.
+		table, want := "settings", 1
+		if actorID != 0 {
+			table, want = "users", 2
+		}
+		var transactional int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('settings', ?) AND ENGINE = 'InnoDB'`, table).Scan(&transactional); err != nil {
+			return err
+		}
+		if transactional != want {
+			return errors.New("settings transaction requires InnoDB tables")
+		}
+		// Check the encoded byte count against the actual column, including
+		// installations where the default TEXT column has been widened.
+		var capacity int64
+		if err := tx.QueryRowContext(ctx, `SELECT CHARACTER_OCTET_LENGTH FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'settings' AND COLUMN_NAME = 'v'`).Scan(&capacity); err != nil {
+			return err
+		}
+		if int64(len(raw)) > capacity {
+			return errors.New("站点配置超过 MySQL 字段容量，未保存")
+		}
+	}
+	if !snap.exists {
+		_, err = tx.ExecContext(ctx, `INSERT INTO settings (k,v,updated_at) VALUES ('system',?,?)`, string(raw), time.Now().Unix())
+	} else if current != string(raw) {
+		_, err = tx.ExecContext(ctx, `UPDATE settings SET v = ?, updated_at = ? WHERE k = 'system'`, string(raw), time.Now().Unix())
+	}
+	if err != nil {
+		return err
+	}
+	// Non-strict connections may report success for a truncated write.
+	// Keep the original row locked until its replacement is verified.
+	if s.driver == "mysql" {
+		var stored string
+		if err := tx.QueryRowContext(ctx, `SELECT v FROM settings WHERE k = 'system' FOR UPDATE`).Scan(&stored); err != nil {
+			return err
+		}
+		if stored != string(raw) {
+			return errors.New("MySQL 站点配置回读不一致，未保存")
+		}
+	}
+	return tx.Commit()
+}
+
+func requireActiveAdmin(ctx context.Context, tx *sql.Tx, lock string, actorID int64) error {
+	var role, status string
+	err := tx.QueryRowContext(ctx, `SELECT role, status FROM users WHERE id = ?`+lock, actorID).Scan(&role, &status)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (role != "admin" || status != "active")) {
+		return ErrSettingsAdminRequired
+	}
 	return err
 }
 
-// MigrateToMySQL copies every table from the active SQLite DB into the target MySQL database
-// preserving all IDs and hot-swaps the Store connection upon verification.
+// MigrateToMySQL copies the SQLite source under a native exclusive lock,
+// which prevents other SQLite connections from overlapping the cutover.
 func (s *Store) MigrateToMySQL(host string, port int, dbName, user, pass string) (map[string]int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.driver == "mysql" {
 		return nil, fmt.Errorf("当前已经运行在 MySQL 引擎上")
+	}
+	ctx := context.Background()
+	source, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Never return a connection with a changed locking mode or manual
+	// transaction to the pool. Closing this physical connection also
+	// releases the SQLite lock on every error path, without replacing s.db.
+	defer source.Raw(func(any) error { return driver.ErrBadConn })
+	if _, err := source.ExecContext(ctx, `PRAGMA busy_timeout = 0`); err != nil {
+		return nil, err
+	}
+	var mode string
+	if err := source.QueryRowContext(ctx, `PRAGMA locking_mode = EXCLUSIVE`).Scan(&mode); err != nil || mode != "exclusive" {
+		return nil, errors.New("无法取得 SQLite 独占迁移锁")
+	}
+	if _, err := source.ExecContext(ctx, `BEGIN EXCLUSIVE`); err != nil {
+		return nil, errors.New("无法独占 SQLite；请关闭其他连接后再迁移")
 	}
 
 	targetCfg := s.boot
@@ -501,13 +737,40 @@ func (s *Store) MigrateToMySQL(host string, port int, dbName, user, pass string)
 		return nil, fmt.Errorf("目标 MySQL 数据库已包含用户数据，请使用一个空数据库进行迁移")
 	}
 
+	// Deleted IDs are still referenced by sessions and immutable audit rows.
+	// Preserve SQLite's high-water mark, not just the highest surviving ID.
+	// ALTER TABLE implicitly commits on MySQL: do it before the copy transaction.
+	var high int64
+	if err := source.QueryRowContext(ctx, `SELECT MAX(COALESCE((SELECT MAX(seq) FROM sqlite_sequence WHERE name='users'),0), COALESCE((SELECT MAX(id) FROM users),0))`).Scan(&high); err != nil {
+		dst.Close()
+		return nil, fmt.Errorf("读取用户编号上限失败: %w", err)
+	}
+	if high < 0 || high == 1<<63-1 {
+		dst.Close()
+		return nil, errors.New("用户编号超出迁移范围")
+	}
+	if high > 0 {
+		next := fmt.Sprintf("%d", high+1)
+		if _, err := dst.Exec(`ALTER TABLE users AUTO_INCREMENT = ` + next); err != nil {
+			dst.Close()
+			return nil, fmt.Errorf("保留用户编号失败: %w", err)
+		}
+		// SHOW CREATE reflects the live value, unlike cached table statistics.
+		var name, ddl string
+		if err := dst.QueryRow(`SHOW CREATE TABLE users`).Scan(&name, &ddl); err != nil || !strings.Contains(ddl+" ", " AUTO_INCREMENT="+next+" ") {
+			dst.Close()
+			return nil, errors.New("无法验证迁移后的用户编号")
+		}
+	}
+
 	tables := []struct {
 		name string
 		cols []string
 	}{
 		{"settings", []string{"k", "v", "updated_at"}},
 		{"strategies", []string{"id", "name", "driver", "url_mode", "custom_domain", "is_default", "admin_only", "config_json", "created_at"}},
-		{"users", []string{"id", "username", "email", "password_hash", "role", "quota_bytes", "used_bytes", "default_strategy_id", "allow_original", "tg_chat_id", "tg_username", "tg_album_id", "status", "preferences_json", "created_at"}},
+		{"users", []string{"id", "username", "email", "password_hash", "role", "quota_bytes", "used_bytes", "default_strategy_id", "allow_original", "tg_chat_id", "tg_username", "tg_album_id", "tg_admin_revision", "tg_target_revision", "status", "preferences_json", "created_at"}},
+		{"tg_admin_audit", []string{"id", "actor_id", "target_id", "action", "old_value", "new_value", "result", "created_at"}},
 		{"invite_codes", []string{"id", "code", "quota_bytes", "max_uses", "used_count", "expires_at", "created_by", "created_at"}},
 		{"albums", []string{"id", "user_id", "name", "description", "cover_key", "created_at"}},
 		{"album_shares", []string{"id", "album_id", "user_id", "code", "password_hash", "expires_at", "views", "created_at"}},
@@ -515,7 +778,25 @@ func (s *Store) MigrateToMySQL(host string, port int, dbName, user, pass string)
 		{"api_tokens", []string{"id", "user_id", "name", "token_prefix", "token_hash", "last_used_at", "created_at"}},
 	}
 
-	tx, err := dst.Begin()
+	// Pin the copy to a strict session, even when the MySQL server defaults
+	// to accepting truncated values. Discard it instead of returning a
+	// connection with different sql_mode settings to the application pool.
+	copyConn, err := dst.Conn(ctx)
+	if err != nil {
+		dst.Close()
+		return nil, err
+	}
+	defer copyConn.Raw(func(any) error { return driver.ErrBadConn })
+	if _, err := copyConn.ExecContext(ctx, `SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')`); err != nil {
+		dst.Close()
+		return nil, fmt.Errorf("无法启用 MySQL 迁移严格模式: %w", err)
+	}
+	var strict int
+	if err := copyConn.QueryRowContext(ctx, `SELECT FIND_IN_SET('STRICT_ALL_TABLES', @@SESSION.sql_mode)`).Scan(&strict); err != nil || strict < 1 {
+		dst.Close()
+		return nil, errors.New("无法验证 MySQL 迁移严格模式")
+	}
+	tx, err := copyConn.BeginTx(ctx, nil)
 	if err != nil {
 		dst.Close()
 		return nil, err
@@ -529,7 +810,7 @@ func (s *Store) MigrateToMySQL(host string, port int, dbName, user, pass string)
 			return nil, fmt.Errorf("清理目标表 %s 失败: %w", tbl.name, err)
 		}
 		colList := strings.Join(tbl.cols, ", ")
-		rows, err := s.db.Query("SELECT " + colList + " FROM " + tbl.name)
+		rows, err := source.QueryContext(ctx, "SELECT "+colList+" FROM "+tbl.name)
 		if err != nil {
 			tx.Rollback()
 			dst.Close()
@@ -542,6 +823,14 @@ func (s *Store) MigrateToMySQL(host string, port int, dbName, user, pass string)
 		}
 		insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", tbl.name, colList, strings.Join(placeholders, ", "))
 
+		// Even strict MySQL can trim excess VARCHAR spaces. The first
+		// column is the primary key (settings.k or id) in every copy plan.
+		verifySQL := "SELECT " + colList + " FROM " + tbl.name + " WHERE " + tbl.cols[0] + " = ?"
+		copied := make([]string, len(tbl.cols))
+		dest := make([]any, len(tbl.cols))
+		for i := range copied {
+			dest[i] = &copied[i]
+		}
 		n := 0
 		for rows.Next() {
 			vals := make([]any, len(tbl.cols))
@@ -566,12 +855,39 @@ func (s *Store) MigrateToMySQL(host string, port int, dbName, user, pass string)
 				dst.Close()
 				return nil, fmt.Errorf("写入表 %s 失败: %w", tbl.name, err)
 			}
+			if err := tx.QueryRowContext(ctx, verifySQL, vals[0]).Scan(dest...); err != nil {
+				rows.Close()
+				tx.Rollback()
+				dst.Close()
+				return nil, fmt.Errorf("回读目标表 %s 失败: %w", tbl.name, err)
+			}
+			// These tables contain only non-null text and integer columns.
+			// Compare bytes, not database collation; never log the values.
+			for i, v := range vals {
+				if v == nil || copied[i] != fmt.Sprint(v) {
+					rows.Close()
+					tx.Rollback()
+					dst.Close()
+					return nil, fmt.Errorf("迁移校验失败：%s.%s 与源库不一致", tbl.name, tbl.cols[i])
+				}
+			}
 			n++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			tx.Rollback()
+			dst.Close()
+			return nil, fmt.Errorf("读取源表 %s 失败: %w", tbl.name, err)
 		}
 		rows.Close()
 		counts[tbl.name] = n
 	}
 
+	if _, err := tx.Exec(clearStaleTGAlbums); err != nil {
+		tx.Rollback()
+		dst.Close()
+		return nil, fmt.Errorf("清理失效的 Telegram 默认相册失败: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		dst.Close()
 		return nil, err

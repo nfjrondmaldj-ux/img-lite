@@ -55,45 +55,49 @@ func New(store *db.Store, webFS fs.FS) *Server {
 	}
 	s.tgBot = tgbot.NewManager(
 		store,
-		func(ctx context.Context, u *model.User, filename string, raw []byte, albumID int64, wantOriginal bool) (*model.Image, error) {
+		func(ctx context.Context, account db.TGAccount, u *model.User, filename string, raw []byte, albumID int64, wantOriginal bool) (*model.Image, error) {
 			convertWebP := true
 			if wantOriginal && CanUploadOriginal(u, s.store.GetSettings()) {
 				convertWebP = false
 			}
 			base, _ := siteurl.Normalize(s.store.GetSettings().SiteURL)
-			return s.HandleBytesUpload(ctx, base, "telegram", u, filename, raw, UploadOverrides{
+			img, err := s.HandleBytesUpload(ctx, base, "telegram", u, filename, raw, UploadOverrides{
+				tgAccount:   &account,
 				AlbumID:     albumID,
 				Visibility:  "public",
 				ConvertWebP: &convertWebP,
 			})
+			if err != nil && imageUploadStatus(err) == http.StatusServiceUnavailable {
+				return nil, tgbot.ErrUploadBusy
+			}
+			return img, err
 		},
-		func(ctx context.Context, u *model.User, key string) error {
-			n, err := s.DeleteImagesAndFiles(ctx, []string{key}, u)
+		func(ctx context.Context, account db.TGAccount, key string) error {
+			query, cancel := context.WithTimeout(ctx, 3*time.Second)
+			img, err := s.store.DeleteTGImage(query, account, key)
+			cancel()
 			if err != nil {
 				return err
 			}
-			if n == 0 {
-				return fmt.Errorf("图片不存在或无权删除")
-			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			s.cleanupDeletedImages(cleanup, []model.Image{img})
 			return nil
 		},
-		func(u *model.User, key string) (string, error) {
-			img, err := s.store.GetImageByKey(key)
-			if err != nil || (img.UserID != u.ID && u.Role != "admin") {
-				return "", fmt.Errorf("图片不存在")
-			}
-			nextVis := "private"
-			if img.Visibility == "private" {
-				nextVis = "public"
-			}
-			if err := s.batchImages([]string{key}, u, nil, &nextVis); err != nil {
+		func(ctx context.Context, account db.TGAccount, key string) (string, error) {
+			img, err := s.store.ToggleTGImage(ctx, account, key)
+			if err != nil {
 				return "", err
 			}
-			return nextVis, nil
+			if img.Visibility == "private" {
+				s.noteImages("private", []model.Image{img})
+			}
+			return img.Visibility, nil
 		},
 		func(u *model.User) bool {
 			return CanUploadOriginal(u, s.store.GetSettings())
 		},
+		s.telegramUploadStatus,
 	)
 
 	cfg := store.GetSettings()
@@ -166,6 +170,14 @@ func isIPBlocked(ip, blockedList string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Server) verifyGuestUpload(r *http.Request, cfg model.SystemSettings, u *model.User) error {
+	if u != nil || !cfg.CaptchaOnGuestUpload {
+		return nil
+	}
+	return s.verifyCaptchaIfNeeded(r.Context(), cfg, true,
+		r.FormValue("captcha_id"), r.FormValue("captcha_code"), r.FormValue("turnstile_token"), s.network(r).client.IP)
 }
 
 func (s *Server) verifyCaptchaIfNeeded(ctx context.Context, cfg model.SystemSettings, enabled bool, captchaID, captchaCode, turnstileToken, ip string) error {
@@ -251,6 +263,44 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 	})
 }
 
+// Guest uploads must be intentional. A rejected credential must not silently
+// change ownership to a guest, or fall back from an explicit token to a cookie.
+func (s *Server) uploadIdentity(r *http.Request) (user *model.User, anonymous bool) {
+	if values := r.Header.Values("Authorization"); len(values) > 0 {
+		if len(values) != 1 {
+			return nil, false
+		}
+		auth := strings.TrimSpace(values[0])
+		if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			return nil, false
+		}
+		u, err := s.store.AuthAPIToken(strings.TrimSpace(auth[7:]))
+		if err != nil {
+			return nil, false
+		}
+		return u, false
+	}
+	// net/http can skip a malformed cookie. Count session fields before
+	// parsing so an unreadable or ambiguous session is never a guest.
+	seen := false
+	for _, line := range r.Header.Values("Cookie") {
+		for field := range strings.SplitSeq(line, ";") {
+			name, _, _ := strings.Cut(field, "=")
+			if strings.TrimSpace(name) != "imglite_sess" {
+				continue
+			}
+			if seen {
+				return nil, false
+			}
+			seen = true
+		}
+	}
+	if !seen {
+		return nil, true
+	}
+	return s.cookieUser(r), false
+}
+
 func (s *Server) currentUser(r *http.Request) *model.User {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -259,7 +309,10 @@ func (s *Server) currentUser(r *http.Request) *model.User {
 			return u
 		}
 	}
+	return s.cookieUser(r)
+}
 
+func (s *Server) cookieUser(r *http.Request) *model.User {
 	c, err := r.Cookie("imglite_sess")
 	if err != nil || c.Value == "" {
 		return nil

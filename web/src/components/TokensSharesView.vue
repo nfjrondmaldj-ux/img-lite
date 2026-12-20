@@ -48,13 +48,7 @@ async function setTGDefaultMode(wantOriginal) {
   try {
     await apiFetch('/api/app/profile/preferences', {
       method: 'PUT',
-      body: {
-        default_strategy_id: props.user.default_strategy_id || 0,
-        preferences: {
-          ...(props.user.preferences || {}),
-          tg_default_original: wantOriginal
-        }
-      }
+      body: { tg_default_original: wantOriginal }
     })
     notify(wantOriginal ? '已设为：Telegram 默认保留无损原图' : '已设为：Telegram 默认转 WebP 压缩')
     emit('userUpdated')

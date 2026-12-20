@@ -10,21 +10,28 @@ const props = defineProps({
 const emit = defineEmits(['change'])
 
 const captchaId = ref('')
-const captchaSvg = ref('')
+const captchaImage = ref('')
 const codeInput = ref('')
 const turnstileEl = ref(null)
 let widgetId = null
+let refreshSequence = 0
 
 async function refresh() {
   if (props.provider === 'builtin') {
+    const seq = ++refreshSequence
     codeInput.value = ''
+    captchaId.value = ''
+    captchaImage.value = ''
+    emitVal()
     try {
       const res = await apiFetch('/api/app/captcha')
+      if (seq !== refreshSequence || props.provider !== 'builtin') return
       captchaId.value = res.captcha_id
-      captchaSvg.value = res.svg
+      captchaImage.value = res.image_url
       emitVal()
     } catch (_) {}
   } else if (props.provider === 'turnstile' && window.turnstile && widgetId !== null) {
+    emitVal('')
     window.turnstile.reset(widgetId)
   }
 }
@@ -89,8 +96,8 @@ defineExpose({ refresh })
       class="flex-1 px-3.5 py-2 text-sm font-mono uppercase rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 focus:outline-none focus:ring-2 focus:ring-indigo-500"
     />
     <img
-      v-if="captchaSvg"
-      :src="captchaSvg"
+      v-if="captchaImage"
+      :src="captchaImage"
       alt="验证码"
       @click="refresh"
       title="点击刷新验证码"

@@ -131,24 +131,28 @@ func (s *Server) handleV1ClearTokens(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/upload
 func (s *Server) handleV1Upload(w http.ResponseWriter, r *http.Request) {
-	u := s.currentUser(r)
+	u, anonymous := s.uploadIdentity(r)
 	cfg := s.store.GetSettings()
-	if u == nil && !cfg.AllowGuestUpload {
+	if u == nil && (!anonymous || !cfg.AllowGuestUpload) {
 		writeV1Err(w, http.StatusUnauthorized, "请提供有效的 Bearer Token")
 		return
 	}
 
 	release, err := tryImageIO(r.Context(), s.imageGate().receiving)
 	if err != nil {
-		writeV1Err(w, imageUploadStatus(err), err.Error())
+		writeV1Err(w, s.observeImageUploadFailure(err), err.Error())
 		return
 	}
 	defer release()
 	if err := parseImageForm(w, r, uploadByteLimit(cfg, u)); err != nil {
-		writeV1Err(w, imageUploadStatus(err), "上传表单无效或文件过大")
+		writeV1Err(w, s.observeImageUploadFailure(err), "上传表单无效或文件过大")
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
+	if err := s.verifyGuestUpload(r, cfg, u); err != nil {
+		writeV1Err(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	fh := firstImageFile(r)
 	if fh == nil {
 		writeV1Err(w, http.StatusBadRequest, "缺少图片字段 file")
@@ -177,7 +181,7 @@ func (s *Server) handleV1Upload(w http.ResponseWriter, r *http.Request) {
 		ConvertWebP: webpPtr,
 	})
 	if err != nil {
-		writeV1Err(w, imageUploadStatus(err), err.Error())
+		writeV1Err(w, s.observeImageUploadFailure(err), err.Error())
 		return
 	}
 	writeV1OK(w, "上传成功", formatV1Image(*img))

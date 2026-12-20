@@ -7,19 +7,75 @@ import (
 	"errors"
 	"image"
 	"image/png"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"img-lite/internal/db"
 	"img-lite/internal/imaging"
 	"img-lite/internal/tgbot"
 )
 
 const resourceURL = "/api/app/admin/image-resources"
+
+type resourceReadHook struct {
+	io.Reader
+	once       sync.Once
+	beforeRead func()
+}
+
+func (r *resourceReadHook) Read(b []byte) (int, error) {
+	r.once.Do(r.beforeRead)
+	return r.Reader.Read(b)
+}
+
+func TestImageResourceSaveRechecksCurrentAdmin(t *testing.T) {
+	for _, revocation := range []struct{ name, role, status string }{
+		{"disable", "admin", "disabled"}, {"demote", "user", "active"},
+	} {
+		t.Run(revocation.name, func(t *testing.T) {
+			s, admin := protectionStore(t)
+			cfg := s.store.GetSettings()
+			cfg.ImageResources = eco
+			if err := saveFixtureSettings(t, s.store, cfg); err != nil {
+				t.Fatal(err)
+			}
+			other, err := db.NewStore(s.store.DataDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			payload, err := json.Marshal(map[string]any{"config": balanced, "revision": resourceRevision(eco)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var called bool
+			var updateErr error
+			body := &resourceReadHook{Reader: bytes.NewReader(payload), beforeRead: func() {
+				called = true
+				updateErr = other.AdminUpdateUser(admin.ID, revocation.role, revocation.status, 1<<20, true, "")
+			}}
+			r := httptest.NewRequest(http.MethodPut, resourceURL, body)
+			c := httptest.NewRecorder()
+			s.setSessionCookie(c, r, admin.ID)
+			r.AddCookie(c.Result().Cookies()[0])
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			if !called || updateErr != nil {
+				t.Fatalf("fixture update did not run: %v", updateErr)
+			}
+			if w.Code != http.StatusForbidden || s.store.GetSettings().ImageResources != eco {
+				t.Fatalf("save after administrator change: HTTP %d, original configuration retained=%t", w.Code, s.store.GetSettings().ImageResources == eco)
+			}
+		})
+	}
+}
 
 func resourceCall(t *testing.T, s *Server, id int64, method, path string, body any, status int) map[string]any {
 	t.Helper()
@@ -59,7 +115,7 @@ func TestLegacyUploadLimitsPartialSave(t *testing.T) {
 	s.tgBot = &tgbot.Manager{}
 	cfg := s.store.GetSettings()
 	cfg.MaxUploadSizeMB, cfg.GuestMaxUploadMB = 500, 500
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	const path = "/api/app/admin/settings"
@@ -77,7 +133,7 @@ func TestInvalidImageResourceRecovery(t *testing.T) {
 	cfg := s.store.GetSettings()
 	cfg.ImageResources = eco
 	cfg.ImageResources.Mode = "invalid"
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	data := resourceCall(t, s, u.ID, "GET", resourceURL, nil, 200)

@@ -85,13 +85,14 @@ func CheckImageSafety(ctx context.Context, cfg model.SystemSettings, thumbWebP [
 	}
 	defer resp.Body.Close()
 
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode >= 300 {
 		if cfg.AIModFailOpen {
 			return nil
 		}
 		return fmt.Errorf("AI 审核接口返回异常 (HTTP %d)", resp.StatusCode)
 	}
+	const maxReply = 8192
+	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
 
 	var parsed struct {
 		Choices []struct {
@@ -100,38 +101,65 @@ func CheckImageSafety(ctx context.Context, cfg model.SystemSettings, thumbWebP [
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Choices) == 0 {
+	if readErr != nil || len(respBytes) > maxReply || json.Unmarshal(respBytes, &parsed) != nil || len(parsed.Choices) == 0 {
 		if cfg.AIModFailOpen {
 			return nil
 		}
 		return fmt.Errorf("解析 AI 审核响应失败")
 	}
 
-	txt := strings.TrimSpace(parsed.Choices[0].Message.Content)
-	// Strip markdown fences if model included ```json ... ```
-	if start := strings.IndexByte(txt, '{'); start >= 0 {
-		if end := strings.LastIndexByte(txt, '}'); end > start {
-			txt = txt[start : end+1]
+	safe, reason, ok := parseImageVerdict(parsed.Choices[0].Message.Content)
+	if !ok {
+		if cfg.AIModFailOpen {
+			return nil
 		}
+		return fmt.Errorf("AI 审核没有返回明确有效的结论")
 	}
-
-	var verdict struct {
-		Safe   bool   `json:"safe"`
-		Reason string `json:"reason"`
-	}
-	if err := json.Unmarshal([]byte(txt), &verdict); err != nil {
-		low := strings.ToLower(txt)
-		if strings.Contains(low, `"safe":false`) || strings.Contains(low, `"safe": false`) {
-			return fmt.Errorf("图片未通过内容安全审核")
-		}
-		return nil
-	}
-	if !verdict.Safe {
-		reason := strings.TrimSpace(verdict.Reason)
+	if !safe {
+		reason = strings.TrimSpace(reason)
 		if reason == "" {
 			reason = "包含违规或广告内容"
 		}
 		return fmt.Errorf("图片未通过安全审核：%s", reason)
 	}
 	return nil
+}
+
+func parseImageVerdict(text string) (safe bool, reason string, ok bool) {
+	text = strings.TrimSpace(text)
+	if prefix, rest, hasLine := strings.Cut(text, "\n"); hasLine &&
+		(strings.TrimSpace(prefix) == "```" || strings.EqualFold(strings.TrimSpace(prefix), "```json")) {
+		if inside, closed := strings.CutSuffix(strings.TrimSpace(rest), "```"); closed {
+			text = strings.TrimSpace(inside)
+		}
+	}
+	d := json.NewDecoder(strings.NewReader(text))
+	if open, err := d.Token(); err != nil || open != json.Delim('{') {
+		return false, "", false
+	}
+	var seenSafe bool
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return false, "", false
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return false, "", false
+		}
+		switch key {
+		case "safe":
+			if seenSafe || (string(value) != "true" && string(value) != "false") {
+				return false, "", false
+			}
+			seenSafe, safe = true, string(value) == "true"
+		case "reason":
+			_ = json.Unmarshal(value, &reason) // Optional display text.
+		}
+	}
+	if end, err := d.Token(); err != nil || end != json.Delim('}') {
+		return false, "", false
+	}
+	_, err := d.Token()
+	return safe, reason, seenSafe && err == io.EOF
 }

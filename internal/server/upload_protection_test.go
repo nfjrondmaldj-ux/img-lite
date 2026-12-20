@@ -128,7 +128,7 @@ func TestUploadProtectionBeforeQRWithNoQuotaDebit(t *testing.T) {
 	for _, scope := range []string{"off", "non_admin"} {
 		cfg := s.store.GetSettings()
 		cfg.BlockQRCodeScope = scope
-		if err := s.store.SaveSettings(cfg); err != nil {
+		if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 			t.Fatal(err)
 		}
 		for _, dest := range []string{"/api/app/upload", "/api/v1/upload"} {
@@ -360,7 +360,7 @@ func TestConcurrentGuestLimit(t *testing.T) {
 	cfg := s.store.GetSettings()
 	cfg.AllowGuestUpload = true
 	cfg.GuestPerMinLimit = 1
-	if err := s.store.SaveSettings(cfg); err != nil {
+	if err := saveFixtureSettings(t, s.store, cfg); err != nil {
 		t.Fatal(err)
 	}
 	raw := protectionPNG(t, 16, 16)

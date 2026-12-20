@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -16,27 +17,34 @@ import (
 	"time"
 
 	"img-lite/internal/db"
+	"img-lite/internal/imaging"
 	"img-lite/internal/model"
 )
 
-type UploadHandler func(ctx context.Context, u *model.User, filename string, raw []byte, albumID int64, wantOriginal bool) (*model.Image, error)
-type DeleteHandler func(ctx context.Context, u *model.User, key string) error
-type ToggleVisHandler func(u *model.User, key string) (string, error)
+type UploadHandler func(ctx context.Context, account db.TGAccount, u *model.User, filename string, raw []byte, albumID int64, wantOriginal bool) (*model.Image, error)
+type DeleteHandler func(ctx context.Context, account db.TGAccount, key string) error
+type ToggleVisHandler func(ctx context.Context, account db.TGAccount, key string) (string, error)
 type CanOriginalChecker func(u *model.User) bool
+
+// ErrUploadBusy lets the upload handler report capacity issues without exposing
+// its own errors, which may contain storage service responses or internal paths.
+var ErrUploadBusy = errors.New("upload temporarily unavailable")
 
 type bindEntry struct {
 	userID    int64
+	proof     db.TGBindProof
 	expiresAt int64
 }
 
 type Manager struct {
-	store       *db.Store
-	onUpload    UploadHandler
-	onDelete    DeleteHandler
-	onToggle    ToggleVisHandler
-	canOriginal CanOriginalChecker
-	httpCli     *http.Client
-	pollCli     *http.Client
+	store        *db.Store
+	onUpload     UploadHandler
+	onDelete     DeleteHandler
+	onToggle     ToggleVisHandler
+	canOriginal  CanOriginalChecker
+	uploadStatus func(context.Context) (AdminUploadStatus, error)
+	httpCli      *http.Client
+	pollCli      *http.Client
 
 	mu          sync.Mutex
 	activeToken string
@@ -45,18 +53,20 @@ type Manager struct {
 	running     bool
 	lastErr     string
 	bindCodes   map[string]bindEntry
+	admin       adminState
 }
 
-func NewManager(store *db.Store, onUpload UploadHandler, onDelete DeleteHandler, onToggle ToggleVisHandler, canOriginal CanOriginalChecker) *Manager {
+func NewManager(store *db.Store, onUpload UploadHandler, onDelete DeleteHandler, onToggle ToggleVisHandler, canOriginal CanOriginalChecker, uploadStatus func(context.Context) (AdminUploadStatus, error)) *Manager {
 	return &Manager{
-		store:       store,
-		onUpload:    onUpload,
-		onDelete:    onDelete,
-		onToggle:    onToggle,
-		canOriginal: canOriginal,
-		httpCli:     &http.Client{Timeout: 30 * time.Second},
-		pollCli:     &http.Client{Timeout: 35 * time.Second},
-		bindCodes:   make(map[string]bindEntry),
+		store:        store,
+		onUpload:     onUpload,
+		onDelete:     onDelete,
+		onToggle:     onToggle,
+		canOriginal:  canOriginal,
+		uploadStatus: uploadStatus,
+		httpCli:      &http.Client{Timeout: 30 * time.Second},
+		pollCli:      &http.Client{Timeout: 35 * time.Second},
+		bindCodes:    make(map[string]bindEntry),
 	}
 }
 
@@ -66,7 +76,16 @@ func (m *Manager) Status() (running bool, botUsername string, lastErr string) {
 	return m.running, m.botUsername, m.lastErr
 }
 
-func (m *Manager) CreateBindCode(userID int64) string {
+func (m *Manager) CreateBindCode(ctx context.Context, userID int64) string {
+	m.mu.Lock()
+	token := m.activeToken
+	m.mu.Unlock()
+	query, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	proof, err := m.store.ReadTGBindProof(query, token, userID)
+	if err != nil {
+		return ""
+	}
 	code := "BD-" + strings.ToUpper(db.RandomSlug(8))
 	now := time.Now().Unix()
 	m.mu.Lock()
@@ -78,21 +97,22 @@ func (m *Manager) CreateBindCode(userID int64) string {
 	}
 	m.bindCodes[code] = bindEntry{
 		userID:    userID,
+		proof:     proof,
 		expiresAt: now + 300, // 5 minutes
 	}
 	return code
 }
 
-func (m *Manager) consumeBindCode(code string) (int64, bool) {
+func (m *Manager) consumeBindCode(code string) (bindEntry, bool) {
 	code = strings.ToUpper(strings.TrimSpace(code))
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, ok := m.bindCodes[code]
 	delete(m.bindCodes, code)
 	if !ok || time.Now().Unix() > e.expiresAt {
-		return 0, false
+		return bindEntry{}, false
 	}
-	return e.userID, true
+	return e, true
 }
 
 func (m *Manager) SyncConfig(enabled bool, token string) {
@@ -106,6 +126,7 @@ func (m *Manager) SyncConfig(enabled bool, token string) {
 			m.cancelFn = nil
 		}
 		m.activeToken = ""
+		m.admin = adminState{}
 		m.running = false
 		m.botUsername = ""
 		m.lastErr = ""
@@ -120,6 +141,9 @@ func (m *Manager) SyncConfig(enabled bool, token string) {
 		m.cancelFn()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	if m.activeToken != token {
+		m.admin = adminState{}
+	}
 	m.activeToken = token
 	m.cancelFn = cancel
 	m.running = true
@@ -132,6 +156,7 @@ func (m *Manager) SyncConfig(enabled bool, token string) {
 type tgUser struct {
 	ID       int64  `json:"id"`
 	Username string `json:"username"`
+	IsBot    bool   `json:"is_bot"`
 }
 
 type tgChat struct {
@@ -154,14 +179,18 @@ type tgDocument struct {
 }
 
 type tgMessage struct {
-	MessageID int64         `json:"message_id"`
-	From      *tgUser       `json:"from"`
-	Chat      tgChat        `json:"chat"`
-	Text      string        `json:"text"`
-	Caption   string        `json:"caption"`
-	Photo     []tgPhotoSize `json:"photo"`
-	Document  *tgDocument   `json:"document"`
-	Animation *tgDocument   `json:"animation"`
+	MessageID     int64           `json:"message_id"`
+	Date          int64           `json:"date"`
+	From          *tgUser         `json:"from"`
+	Chat          tgChat          `json:"chat"`
+	Text          string          `json:"text"`
+	Caption       string          `json:"caption"`
+	Photo         []tgPhotoSize   `json:"photo"`
+	Document      *tgDocument     `json:"document"`
+	Animation     *tgDocument     `json:"animation"`
+	ForwardOrigin json.RawMessage `json:"forward_origin"`
+	ForwardDate   int64           `json:"forward_date"`
+	ViaBot        *tgUser         `json:"via_bot"`
 }
 
 type tgCallbackQuery struct {
@@ -186,7 +215,7 @@ func (m *Manager) tgCall(ctx context.Context, token, method string, payload any)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法构建 Telegram API 请求")
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -197,10 +226,20 @@ func (m *Manager) tgCall(ctx context.Context, token, method string, payload any)
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("连接 Telegram API 失败")
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("Bot Token 无效")
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Telegram API 请求失败 (HTTP %d)", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("读取 Telegram API 响应失败")
+	}
+	return raw, nil
 }
 
 func (m *Manager) pollLoop(ctx context.Context, token string) {
@@ -208,21 +247,20 @@ func (m *Manager) pollLoop(ctx context.Context, token string) {
 	rawMe, err := m.tgCall(ctx, token, "getMe", nil)
 	if err != nil {
 		m.mu.Lock()
-		m.lastErr = "连接 Telegram API 失败: " + err.Error()
+		m.lastErr = err.Error()
 		m.running = false
 		m.mu.Unlock()
 		return
 	}
 	var meRes struct {
-		OK          bool   `json:"ok"`
-		Description string `json:"description"`
-		Result      struct {
+		OK     bool `json:"ok"`
+		Result struct {
 			Username string `json:"username"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(rawMe, &meRes); err != nil || !meRes.OK {
 		m.mu.Lock()
-		m.lastErr = "Bot Token 无效: " + meRes.Description
+		m.lastErr = "Bot Token 无效或 Telegram 校验失败"
 		m.running = false
 		m.mu.Unlock()
 		return
@@ -281,11 +319,18 @@ func (m *Manager) pollLoop(ctx context.Context, token string) {
 }
 
 func (m *Manager) sendHTML(ctx context.Context, token string, chatID, replyTo int64, text string, keyboard any) {
+	_, _ = m.sendHTMLMessage(ctx, token, chatID, replyTo, text, keyboard, false)
+}
+
+func (m *Manager) sendHTMLMessage(ctx context.Context, token string, chatID, replyTo int64, text string, keyboard any, protect bool) ([]byte, error) {
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
+	}
+	if protect {
+		payload["protect_content"] = true
 	}
 	if replyTo > 0 {
 		payload["reply_to_message_id"] = replyTo
@@ -293,7 +338,7 @@ func (m *Manager) sendHTML(ctx context.Context, token string, chatID, replyTo in
 	if keyboard != nil {
 		payload["reply_markup"] = keyboard
 	}
-	_, _ = m.tgCall(ctx, token, "sendMessage", payload)
+	return m.tgCall(ctx, token, "sendMessage", payload)
 }
 
 func humanBytes(b int64) string {
@@ -309,30 +354,57 @@ func humanBytes(b int64) string {
 	return fmt.Sprintf("%.2f GB", float64(b)/1073741824.0)
 }
 
+func ownPrivateChat(chat tgChat, from *tgUser) bool {
+	return from != nil && !from.IsBot && privateAdminChat(chat, from.ID)
+}
+
+// The process's active token can be stale when another instance updates the
+// shared database. Do not serve ordinary updates using only in-memory config.
+func (m *Manager) currentBot(ctx context.Context, token string) bool {
+	m.mu.Lock()
+	active := m.activeToken == token && token != ""
+	m.mu.Unlock()
+	if !active {
+		return false
+	}
+	query, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cfg, err := m.store.ReadSettingsContext(query)
+	return err == nil && cfg.TGBotEnabled && strings.TrimSpace(cfg.TGBotToken) == token
+}
+
 func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessage) {
 	chatID := msg.Chat.ID
 	txt := strings.TrimSpace(msg.Text)
+	if m.handleAdminMessage(ctx, token, msg, txt) {
+		return
+	}
+	if !ownPrivateChat(msg.Chat, msg.From) || !m.currentBot(ctx, token) {
+		return
+	}
 
 	if strings.HasPrefix(txt, "/bind") {
+		if !directAdminMessage(msg) {
+			return
+		}
 		parts := strings.Fields(txt)
 		if len(parts) < 2 {
 			m.sendHTML(ctx, token, chatID, msg.MessageID, "请在图床网页端「API 与客户端」生成绑定口令，然后发送：\n<code>/bind BD-XXXXXXXX</code>", nil)
 			return
 		}
-		uid, ok := m.consumeBindCode(parts[1])
+		entry, ok := m.consumeBindCode(parts[1])
 		if !ok {
 			m.sendHTML(ctx, token, chatID, msg.MessageID, "❌ 绑定口令无效或已过期（有效期 5 分钟），请在网页端重新生成。", nil)
 			return
 		}
-		tgName := ""
-		if msg.From != nil {
-			tgName = msg.From.Username
-		}
-		if err := m.store.BindUserTelegram(uid, chatID, tgName); err != nil {
-			m.sendHTML(ctx, token, chatID, msg.MessageID, "❌ 绑定失败："+html.EscapeString(err.Error()), nil)
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := m.store.BindUserTelegramFromBot(query, token, entry.proof, chatID, msg.From.Username)
+		cancel()
+		if err != nil {
+			m.sendHTML(ctx, token, chatID, msg.MessageID, "❌ 绑定未完成，请从网页重新生成口令。", nil)
 			return
 		}
-		u, _ := m.store.GetUserByID(uid)
+		u, _ := m.store.GetUserByID(entry.userID)
 		uname := ""
 		if u != nil {
 			uname = u.Username
@@ -344,8 +416,10 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 		return
 	}
 
-	u, err := m.store.GetUserByTGChatID(chatID)
-	if err != nil || u == nil || u.Status != "active" {
+	query, cancel := context.WithTimeout(ctx, 3*time.Second)
+	u, account, err := m.store.ReadTGAccount(query, token, chatID)
+	cancel()
+	if err != nil {
 		m.sendHTML(ctx, token, chatID, msg.MessageID,
 			"🔒 当前 Telegram 尚未绑定图床账号。\n请先登录图床网页端 ➔ <b>「API 与分享」</b> ➔ 点击生成 TG 绑定口令，并在此发送 <code>/bind 口令</code>。",
 			nil)
@@ -360,10 +434,14 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 		if isDefOrig {
 			modeDesc = "💎 默认保留无损原图 (净除 EXIF)"
 		}
-		m.sendHTML(ctx, token, chatID, msg.MessageID, fmt.Sprintf(
+		help := fmt.Sprintf(
 			"👋 已绑定账号：<b>%s</b>\n当前上传模式：<b>%s</b>\n\n<b>使用方式：</b>\n1️⃣ 直接发照片或发送图片文件即可入库并获取论坛链接（注：TG「照片」会被电报客户端预压缩，需 100%% 原画质请在 TG 选「以文件发送」）\n2️⃣ 单次临时覆盖：图片附言带 <code>/raw</code> 强制原图，带 <code>/webp</code> 强制转 WebP，带 <code>#相册名</code> 归入指定相册\n\n<b>常用指令：</b>\n/mode — 切换默认原图 / 默认压缩模式\n/albums — 选择默认上传相册\n/me — 查看存储配额与统计",
 			html.EscapeString(u.Username), modeDesc,
-		), nil)
+		)
+		if u.Role == "admin" && m.adminMessageAllowed(ctx, token, msg) {
+			help += "\n/admin — 站点管理"
+		}
+		m.sendHTML(ctx, token, chatID, msg.MessageID, help, nil)
 		return
 	}
 
@@ -386,13 +464,16 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 	}
 
 	if strings.HasPrefix(txt, "/me") {
+		if current, err := m.store.GetUserByID(u.ID); err == nil {
+			u.ImageCount = current.ImageCount
+		}
 		quotaStr := "无限制"
 		if u.QuotaBytes > 0 {
 			quotaStr = humanBytes(u.QuotaBytes)
 		}
 		albumLabel := "未分类"
 		if u.TGAlbumID > 0 {
-			if al, err := m.store.GetAlbum(u.TGAlbumID); err == nil {
+			if al, err := m.store.GetAlbum(u.TGAlbumID); err == nil && al.UserID == u.ID {
 				albumLabel = al.Name
 			}
 		}
@@ -478,14 +559,32 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 	}
 
 	rawBytes, err := m.downloadTGFile(ctx, token, fileID)
+	if !m.currentBot(ctx, token) {
+		return
+	}
+	query, cancel = context.WithTimeout(ctx, 3*time.Second)
+	_, currentAccount, readErr := m.store.ReadTGAccount(query, token, chatID)
+	cancel()
+	if readErr != nil || currentAccount != account {
+		return
+	}
 	if err != nil {
 		m.sendHTML(ctx, token, chatID, msg.MessageID, "❌ 下载 Telegram 文件失败："+html.EscapeString(err.Error()), nil)
 		return
 	}
 
-	img, err := m.onUpload(ctx, u, fileName, rawBytes, targetAlbumID, wantOriginal)
+	img, err := m.onUpload(ctx, account, u, fileName, rawBytes, targetAlbumID, wantOriginal)
 	if err != nil {
-		m.sendHTML(ctx, token, chatID, msg.MessageID, "❌ 上传处理失败："+html.EscapeString(err.Error()), nil)
+		message := "❌ 上传处理失败，请稍后重试。"
+		switch {
+		case errors.Is(err, db.ErrImageCommitUnknown):
+			message = "⚠️ 无法确认是否已保存，请先检查图库，避免重复上传。"
+		case errors.Is(err, imaging.ErrImageLimit):
+			message = "❌ 图片超过站点处理限制。"
+		case errors.Is(err, ErrUploadBusy), errors.Is(err, context.DeadlineExceeded):
+			message = "❌ 暂时无法处理图片，请稍后重试。"
+		}
+		m.sendHTML(ctx, token, chatID, msg.MessageID, message, nil)
 		return
 	}
 
@@ -528,32 +627,35 @@ func (m *Manager) albumBtnLabel(active bool, name string) string {
 func (m *Manager) downloadTGFile(ctx context.Context, token, fileID string) ([]byte, error) {
 	raw, err := m.tgCall(ctx, token, "getFile", map[string]any{"file_id": fileID})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("获取文件路径失败：%w", err)
 	}
 	var res struct {
-		OK          bool   `json:"ok"`
-		Description string `json:"description"`
-		Result      struct {
+		OK     bool `json:"ok"`
+		Result struct {
 			FilePath string `json:"file_path"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil || !res.OK || res.Result.FilePath == "" {
-		return nil, fmt.Errorf("获取文件路径失败 (%s)", res.Description)
+		return nil, fmt.Errorf("获取文件路径失败")
 	}
 	dlURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", token, res.Result.FilePath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法构建 Telegram 下载请求")
 	}
 	resp, err := m.httpCli.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("连接 Telegram 下载服务失败")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 105<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 105<<20))
+	if err != nil {
+		return nil, fmt.Errorf("读取 Telegram 下载响应失败")
+	}
+	return data, nil
 }
 
 func (m *Manager) handleCallback(ctx context.Context, token string, cb *tgCallbackQuery) {
@@ -563,13 +665,25 @@ func (m *Manager) handleCallback(ctx context.Context, token string, cb *tgCallba
 			"text":              text,
 		})
 	}
+	if m.handleAdminWriteCallback(ctx, token, cb, answer) || m.handleAdminCallback(ctx, token, cb, answer) {
+		return
+	}
 	if cb.Message == nil {
 		answer("消息上下文不存在")
 		return
 	}
-	u, err := m.store.GetUserByTGChatID(cb.Message.Chat.ID)
-	if err != nil || u == nil {
-		answer("账号未绑定")
+	if !ownPrivateChat(cb.Message.Chat, &cb.From) {
+		answer("仅限本人私聊操作")
+		return
+	}
+	if !m.currentBot(ctx, token) {
+		return
+	}
+	query, cancel := context.WithTimeout(ctx, 3*time.Second)
+	u, account, err := m.store.ReadTGAccount(query, token, cb.Message.Chat.ID)
+	cancel()
+	if err != nil {
+		answer("账号未绑定或不可用")
 		return
 	}
 
@@ -578,9 +692,16 @@ func (m *Manager) handleCallback(ctx context.Context, token string, cb *tgCallba
 			answer("当前账号无原图直传权限")
 			return
 		}
-		wantOrig := strings.TrimPrefix(cb.Data, "mode:") == "orig"
-		if err := m.store.SetUserTGDefaultOriginal(u.ID, wantOrig); err != nil {
-			answer("保存失败: " + err.Error())
+		if cb.Data != "mode:orig" && cb.Data != "mode:webp" {
+			answer("无效的上传模式")
+			return
+		}
+		wantOrig := cb.Data == "mode:orig"
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := m.store.SetTGAccountMode(query, account, wantOrig)
+		cancel()
+		if err != nil {
+			answer("保存失败，请重新打开菜单")
 			return
 		}
 		label := "⚡ 默认转 WebP 压缩"
@@ -593,13 +714,20 @@ func (m *Manager) handleCallback(ctx context.Context, token string, cb *tgCallba
 	}
 
 	if strings.HasPrefix(cb.Data, "album:") {
-		aid, _ := strconv.ParseInt(strings.TrimPrefix(cb.Data, "album:"), 10, 64)
-		_ = m.store.SetUserTGAlbum(u.ID, aid)
-		name := "未分类"
-		if aid > 0 {
-			if al, err := m.store.GetAlbum(aid); err == nil {
-				name = al.Name
-			}
+		aid, err := strconv.ParseInt(strings.TrimPrefix(cb.Data, "album:"), 10, 64)
+		if err != nil || aid < 0 {
+			answer("无效的相册")
+			return
+		}
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		name, err := m.store.SetTGAccountAlbum(query, account, aid)
+		cancel()
+		if err != nil {
+			answer("保存失败，请重新打开菜单")
+			return
+		}
+		if aid == 0 {
+			name = "未分类"
 		}
 		answer("已切换默认相册为：" + name)
 		m.sendHTML(ctx, token, cb.Message.Chat.ID, 0, "✅ 已将默认上传相册切换为：<b>"+html.EscapeString(name)+"</b>", nil)
@@ -608,24 +736,26 @@ func (m *Manager) handleCallback(ctx context.Context, token string, cb *tgCallba
 
 	if strings.HasPrefix(cb.Data, "del:") {
 		key := strings.TrimPrefix(cb.Data, "del:")
-		if err := m.onDelete(ctx, u, key); err != nil {
-			answer("删除失败: " + err.Error())
+		if err := m.onDelete(ctx, account, key); err != nil {
+			answer("删除失败，请刷新后重试")
 			return
 		}
-		answer("已从图床彻底删除")
+		answer("已从图库删除")
 		_, _ = m.tgCall(ctx, token, "editMessageText", map[string]any{
 			"chat_id":    cb.Message.Chat.ID,
 			"message_id": cb.Message.MessageID,
-			"text":       "🗑️ 该图片及服务器底层存储文件已被您彻底删除。",
+			"text":       "🗑️ 该图片已从图库删除。",
 		})
 		return
 	}
 
 	if strings.HasPrefix(cb.Data, "vis:") {
 		key := strings.TrimPrefix(cb.Data, "vis:")
-		newVis, err := m.onToggle(u, key)
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		newVis, err := m.onToggle(query, account, key)
+		cancel()
 		if err != nil {
-			answer("切换失败: " + err.Error())
+			answer("切换失败，请刷新后重试")
 			return
 		}
 		if newVis == "private" {

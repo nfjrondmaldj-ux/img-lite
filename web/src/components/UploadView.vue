@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { UploadCloud, Copy, CheckCircle2, AlertCircle, Trash2, Sparkles, Lock, Globe } from 'lucide-vue-next'
 import { FORMAT_OPTIONS, apiFetch, copyText, formatBytes, getLinkByFormat, notify } from '../api'
 import LightboxModal from './LightboxModal.vue'
@@ -7,6 +7,7 @@ import CaptchaWidget from './CaptchaWidget.vue'
 
 const props = defineProps({
   user: Object,
+  savePreferences: Function,
   strategies: Array,
   defaultWebp: Boolean,
   defaultWatermark: Boolean,
@@ -16,17 +17,19 @@ const props = defineProps({
   captchaOnGuestUpload: Boolean,
   turnstileSiteKey: String
 })
-const emit = defineEmits(['uploaded'])
+const emit = defineEmits(['uploaded', 'session-invalid'])
 
 const albums = ref([])
 const dragging = ref(false)
 const fileInput = ref(null)
 const activeImage = ref(null)
 const guestCaptchaRef = ref(null)
-const guestCaptchaData = ref({ captcha_id: '', captcha_code: '', turnstile_token: '' })
+const emptyCaptcha = () => ({ captcha_id: '', captcha_code: '', turnstile_token: '' })
+const guestCaptchaData = ref(emptyCaptcha())
+const guestCaptchaPending = ref(false)
 const needGuestCaptcha = computed(() => !props.user && props.captchaOnGuestUpload && props.captchaProvider && props.captchaProvider !== 'off')
 
-const opts = reactive({
+const newOptions = () => ({
   strategy_id: props.user?.default_strategy_id || 0,
   album_id: 0,
   visibility: 'public',
@@ -34,6 +37,23 @@ const opts = reactive({
   watermark: props.defaultWatermark ?? false,
   copy_format: props.user?.preferences?.default_format || 'markdown',
   auto_copy: props.user?.preferences?.auto_copy ?? true
+})
+const opts = reactive(newOptions())
+const savedPrefs = {}
+const pendingPrefs = new Map()
+const uploadPreferenceValues = u => ({
+  strategy_id: u?.default_strategy_id || 0,
+  copy_format: u?.preferences?.default_format || 'markdown',
+  auto_copy: u?.preferences?.auto_copy ?? true
+})
+Object.assign(savedPrefs, uploadPreferenceValues(props.user))
+
+watch(() => uploadPreferenceValues(props.user), (next, previous) => {
+  for (const key of Object.keys(next)) {
+    if (next[key] === previous[key]) continue
+    savedPrefs[key] = next[key]
+    if (!pendingPrefs.has(key)) opts[key] = next[key]
+  }
 })
 
 watch(() => props.canUploadOriginal, allowed => {
@@ -45,27 +65,31 @@ let qSeq = 1
 
 async function loadAlbums() {
   if (!props.user) return
+  const generation = uploadGeneration
   try {
-    albums.value = await apiFetch('/api/app/albums')
+    const result = await apiFetch('/api/app/albums')
+    if (isCurrent(generation)) albums.value = result
   } catch (_) {}
 }
 
-async function savePrefSilently() {
-  if (!props.user) return
+async function savePref(body) {
+  if (!props.user || !props.savePreferences) return
+  const key = Object.hasOwn(body, 'default_strategy_id') ? 'strategy_id' :
+    Object.hasOwn(body.preferences, 'default_format') ? 'copy_format' : 'auto_copy'
+  const generation = uploadGeneration
+  const pending = Symbol()
+  pendingPrefs.set(key, pending)
   try {
-    await apiFetch('/api/app/profile/preferences', {
-      method: 'PUT',
-      body: {
-        default_strategy_id: Number(opts.strategy_id) || 0,
-        preferences: {
-          ...(props.user.preferences || {}),
-          default_format: opts.copy_format,
-          auto_copy: opts.auto_copy,
-          theme: props.user.preferences?.theme || 'system'
-        }
-      }
-    })
-  } catch (_) {}
+    const updated = await props.savePreferences(body)
+    if (isCurrent(generation)) savedPrefs[key] = uploadPreferenceValues(updated)[key]
+  } catch (err) {
+    if (isCurrent(generation) && pendingPrefs.get(key) === pending) notify(`偏好保存失败：${err.message}`, 'error')
+  } finally {
+    if (isCurrent(generation) && pendingPrefs.get(key) === pending) {
+      pendingPrefs.delete(key)
+      opts[key] = savedPrefs[key]
+    }
+  }
 }
 
 const doneImages = computed(() => queue.value.filter(x => x.status === 'done' && x.result).map(x => x.result))
@@ -73,6 +97,33 @@ const doneImages = computed(() => queue.value.filter(x => x.status === 'done' &&
 const phaseLabels = { receiving: '上传中…', waiting: '排队中…', processing: '处理中…' }
 const polls = new Set()
 let mounted = false
+let uploadGeneration = 0
+let uploadController
+
+function isCurrent(generation) {
+  return mounted && generation === uploadGeneration
+}
+
+function invalidateUploads() {
+  uploadGeneration++
+  uploadController?.abort()
+  uploadController = undefined
+  for (const stop of polls) stop()
+  queue.value = []
+  albums.value = []
+  activeImage.value = null
+  dragging.value = false
+  guestCaptchaData.value = emptyCaptcha()
+  guestCaptchaPending.value = false
+  pendingPrefs.clear()
+  Object.assign(savedPrefs, uploadPreferenceValues(props.user))
+  Object.assign(opts, newOptions())
+}
+
+watch(() => props.user?.id, () => {
+  invalidateUploads()
+  if (mounted) loadAlbums()
+}, { flush: 'sync' })
 
 function watchUpload(id, item) {
   const controller = new AbortController()
@@ -97,15 +148,15 @@ function watchUpload(id, item) {
   return stop
 }
 
-async function uploadFile(fd, item) {
-  const options = { method: 'POST', body: fd }
+async function uploadFile(fd, item, signal, owner) {
+  const options = { method: 'POST', body: fd, signal, headers: { 'X-Upload-Owner': owner } }
   let stop
   if (mounted) {
     try {
       const bytes = crypto.getRandomValues(new Uint8Array(16))
       const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
       stop = watchUpload(id, item)
-      options.headers = { 'X-Upload-Id': id }
+      options.headers['X-Upload-Id'] = id
     } catch (_) {
       // Status is optional; send the same upload without an ID.
     }
@@ -118,13 +169,36 @@ async function uploadFile(fd, item) {
 }
 
 async function handleFiles(fileList) {
+  if (!mounted) return
+  const generation = uploadGeneration
+  const owner = props.user ? String(props.user.id) : 'guest'
+  const current = () => isCurrent(generation)
+  try {
+    uploadController ??= new AbortController()
+  } catch (_) {
+    // The generation guard still prevents dispatch and stale callbacks.
+  }
+  const signal = uploadController?.signal
   const files = Array.from(fileList || []).filter(f => f && f.type.startsWith('image/'))
   if (!files.length) {
     return notify('请选择或粘贴有效的图片文件（JPG / PNG / WebP / GIF）', 'error')
   }
 
+  const captcha = needGuestCaptcha.value ? guestCaptchaData.value : null
+  if (captcha) {
+    if (files.length !== 1) return notify('游客验证每次只可上传一张图片，请重新选择', 'error')
+    if (guestCaptchaPending.value) return notify('请等待当前图片上传结束，再完成新的验证', 'error')
+    const ready = props.captchaProvider === 'turnstile'
+      ? !!captcha.turnstile_token
+      : !!(captcha.captcha_id && captcha.captcha_code.trim())
+    if (!ready) return notify('请先完成新的游客验证', 'error')
+    guestCaptchaPending.value = true
+    guestCaptchaData.value = emptyCaptcha()
+  }
+
   const batchResults = []
   for (const file of files) {
+    if (!current()) return
     const item = reactive({
       id: qSeq++,
       name: file.name || `paste-${Date.now()}.png`,
@@ -143,32 +217,43 @@ async function handleFiles(fileList) {
     fd.append('visibility', opts.visibility)
     fd.append('convert_webp', String(opts.convert_webp))
     fd.append('watermark', String(opts.watermark))
-    if (needGuestCaptcha.value) {
-      fd.append('captcha_id', guestCaptchaData.value.captcha_id || '')
-      fd.append('captcha_code', guestCaptchaData.value.captcha_code || '')
-      fd.append('turnstile_token', guestCaptchaData.value.turnstile_token || '')
+    if (captcha) {
+      fd.append('captcha_id', captcha.captcha_id || '')
+      fd.append('captcha_code', captcha.captcha_code || '')
+      fd.append('turnstile_token', captcha.turnstile_token || '')
     }
 
     try {
-      const res = await uploadFile(fd, item)
+      const res = await uploadFile(fd, item, signal, owner)
+      if (!current()) return
       item.status = 'done'
       item.result = res
       batchResults.push(res)
-      if (needGuestCaptcha.value) guestCaptchaRef.value?.refresh()
     } catch (e) {
+      if (!current()) return
+      if (e.status === 401) {
+        invalidateUploads()
+        emit('session-invalid')
+        return
+      }
       item.status = 'error'
       item.error = e.message
       notify(`${item.name}: ${e.message}`, 'error')
-      if (needGuestCaptcha.value) guestCaptchaRef.value?.refresh()
+    } finally {
+      if (captcha && current()) {
+        guestCaptchaData.value = emptyCaptcha()
+        guestCaptchaPending.value = false
+        guestCaptchaRef.value?.refresh()
+      }
     }
   }
 
-  if (batchResults.length > 0) {
+  if (current() && batchResults.length > 0) {
     emit('uploaded')
     if (opts.auto_copy) {
       const joined = batchResults.map(img => getLinkByFormat(img, opts.copy_format)).join('\n')
       const fmtObj = FORMAT_OPTIONS.find(f => f.key === opts.copy_format)
-      await copyText(joined, `上传完成！已自动复制 ${batchResults.length} 张图的 ${fmtObj?.short || opts.copy_format} 代码`)
+      await copyText(joined, `上传完成！已自动复制 ${batchResults.length} 张图的 ${fmtObj?.short || opts.copy_format} 代码`, current)
     } else {
       notify(`成功上传 ${batchResults.length} 张图片`)
     }
@@ -219,9 +304,9 @@ onMounted(() => {
   loadAlbums()
   window.addEventListener('paste', onPaste)
 })
-onUnmounted(() => {
+onBeforeUnmount(() => {
   mounted = false
-  for (const stop of polls) stop()
+  invalidateUploads()
   window.removeEventListener('paste', onPaste)
 })
 </script>
@@ -231,7 +316,7 @@ onUnmounted(() => {
     <!-- Quick Forum Upload Toolbar -->
     <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2.5">
-        <select v-if="strategies?.length" v-model="opts.strategy_id" @change="savePrefSilently" class="px-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
+        <select v-if="strategies?.length" v-model="opts.strategy_id" @change="savePref({ default_strategy_id: Number(opts.strategy_id) || 0 })" class="px-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
           <option :value="0">默认存储策略</option>
           <option v-for="st in strategies" :key="st.id" :value="st.id">存储: {{ st.name }}</option>
         </select>
@@ -241,12 +326,12 @@ onUnmounted(() => {
           <option v-for="al in albums" :key="al.id" :value="al.id">相册: {{ al.name }}</option>
         </select>
 
-        <button type="button" @click="opts.visibility = opts.visibility === 'public' ? 'private' : 'public'"
+        <button type="button" :disabled="!user" @click="user && (opts.visibility = opts.visibility === 'public' ? 'private' : 'public')"
           :class="opts.visibility === 'private' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/40' : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'"
           class="px-3 py-1.5 text-xs rounded-xl border inline-flex items-center gap-1.5 font-medium transition">
           <Lock v-if="opts.visibility === 'private'" class="w-3.5 h-3.5" />
           <Globe v-else class="w-3.5 h-3.5 text-emerald-500" />
-          <span>{{ opts.visibility === 'private' ? '仅自己可见' : '公开外链' }}</span>
+          <span>{{ !user ? '游客仅可上传公开图片' : opts.visibility === 'private' ? '仅自己可见' : '公开外链' }}</span>
         </button>
 
         <label v-if="canUploadOriginal"
@@ -269,13 +354,13 @@ onUnmounted(() => {
       <div class="flex flex-wrap items-center gap-2.5">
         <div class="flex items-center gap-1.5 text-xs">
           <span class="text-slate-400">默认格式:</span>
-          <select v-model="opts.copy_format" @change="savePrefSilently" class="px-2.5 py-1.5 text-xs font-medium rounded-xl border border-indigo-200 dark:border-indigo-800/60 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
+          <select v-model="opts.copy_format" @change="savePref({ preferences: { default_format: opts.copy_format } })" class="px-2.5 py-1.5 text-xs font-medium rounded-xl border border-indigo-200 dark:border-indigo-800/60 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
             <option v-for="f in FORMAT_OPTIONS" :key="f.key" :value="f.key">{{ f.label }}</option>
           </select>
         </div>
 
         <label class="text-xs inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-600 dark:text-slate-300">
-          <input type="checkbox" v-model="opts.auto_copy" @change="savePrefSilently" class="accent-indigo-600 rounded" />
+          <input type="checkbox" v-model="opts.auto_copy" @change="savePref({ preferences: { auto_copy: opts.auto_copy } })" class="accent-indigo-600 rounded" />
           <span>传完自动复制</span>
         </label>
       </div>
@@ -284,7 +369,7 @@ onUnmounted(() => {
     <!-- Guest Captcha Gate (when enabled by admin) -->
     <div v-if="needGuestCaptcha" class="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/50 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
       <div class="text-xs text-slate-600 dark:text-slate-300">
-        <span class="font-semibold text-amber-600 dark:text-amber-400">游客上传验证：</span>请先输入验证码后再选择或粘贴图片上传
+        <span class="font-semibold text-amber-600 dark:text-amber-400">游客上传验证：</span>每次完成验证后，只能选择、拖放或粘贴一张图片
       </div>
       <div class="w-full sm:w-80">
         <CaptchaWidget ref="guestCaptchaRef" :provider="captchaProvider" :site-key="turnstileSiteKey" @change="v => (guestCaptchaData = v)" />
@@ -299,12 +384,12 @@ onUnmounted(() => {
       @click="fileInput?.click()"
       :class="dragging ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 scale-[1.005]' : 'border-slate-300/90 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 dark:hover:border-indigo-500'"
       class="border-2 border-dashed rounded-2xl p-10 sm:p-14 text-center cursor-pointer transition-all duration-200 shadow-xs">
-      <input ref="fileInput" type="file" accept="image/*" multiple class="hidden" @change="handleFiles($event.target.files); $event.target.value = ''" />
+      <input ref="fileInput" type="file" accept="image/*" :multiple="!needGuestCaptcha" class="hidden" @change="handleFiles($event.target.files); $event.target.value = ''" />
       <div class="w-14 h-14 mx-auto rounded-2xl bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-4">
         <UploadCloud class="w-7 h-7" />
       </div>
       <h2 class="text-base sm:text-lg font-semibold">
-        拖拽多张图片到这里、点击选择，或直接按 <kbd class="px-2 py-0.5 text-xs font-mono rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700">Ctrl + V</kbd> 粘贴截图
+        {{ needGuestCaptcha ? '拖拽一张图片' : '拖拽多张图片' }}到这里、点击选择，或直接按 <kbd class="px-2 py-0.5 text-xs font-mono rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700">Ctrl + V</kbd> 粘贴截图
       </h2>
       <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
         单图最大 {{ maxSizeMb || 100 }} MB · 自动扶正方向并净除 EXIF 定位隐私 · 动态 GIF 自动原样保护

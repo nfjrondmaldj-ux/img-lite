@@ -32,16 +32,16 @@ func HashToken(raw string) string {
 
 const userSelectCols = `id, username, email, password_hash, role, quota_bytes, used_bytes, default_strategy_id, allow_original, tg_chat_id, tg_username, tg_album_id, status, preferences_json, created_at`
 
-func scanUser(scanner interface{ Scan(dest ...any) error }) (*model.User, error) {
+func scanUser(scanner interface{ Scan(dest ...any) error }, extra ...any) (*model.User, error) {
 	var u model.User
 	var prefRaw string
 	var allowOrig int
-	err := scanner.Scan(
+	err := scanner.Scan(append([]any{
 		&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role,
 		&u.QuotaBytes, &u.UsedBytes, &u.DefaultStrategyID, &allowOrig,
 		&u.TGChatID, &u.TGUsername, &u.TGAlbumID,
 		&u.Status, &prefRaw, &u.CreatedAt,
-	)
+	}, extra...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -61,12 +61,16 @@ func scanUser(scanner interface{ Scan(dest ...any) error }) (*model.User, error)
 }
 
 func (s *Store) GetUserByID(id int64) (*model.User, error) {
-	row := s.DB().QueryRow(`SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
+	return getUserByID(s.DB(), id)
+}
+
+func getUserByID(conn *sql.DB, id int64) (*model.User, error) {
+	row := conn.QueryRow(`SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
 	u, err := scanUser(row)
 	if err != nil {
 		return nil, err
 	}
-	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, u.ID).Scan(&u.ImageCount)
+	_ = conn.QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, u.ID).Scan(&u.ImageCount)
 	return u, nil
 }
 
@@ -90,30 +94,62 @@ func (s *Store) GetUserByTGChatID(chatID int64) (*model.User, error) {
 }
 
 func (s *Store) BindUserTelegram(userID, chatID int64, tgUsername string) error {
-	// Unbind any old user who previously bound this chatID
-	_, _ = s.DB().Exec(`UPDATE users SET tg_chat_id = 0, tg_username = '' WHERE tg_chat_id = ?`, chatID)
-	_, err := s.DB().Exec(`UPDATE users SET tg_chat_id = ?, tg_username = ? WHERE id = ?`, chatID, strings.TrimPrefix(strings.TrimSpace(tgUsername), "@"), userID)
-	return err
+	return s.bindUserTelegram(context.Background(), "", nil, userID, chatID, tgUsername)
 }
 
-func (s *Store) UnbindUserTelegram(userID int64) error {
-	_, err := s.DB().Exec(`UPDATE users SET tg_chat_id = 0, tg_username = '', tg_album_id = 0 WHERE id = ?`, userID)
-	return err
+func (s *Store) BindUserTelegramFromBot(ctx context.Context, token string, proof TGBindProof, chatID int64, tgUsername string) error {
+	if token == "" || chatID <= 0 {
+		return sql.ErrNoRows
+	}
+	return s.bindUserTelegram(ctx, token, &proof, proof.userID, chatID, tgUsername)
 }
 
-func (s *Store) SetUserTGAlbum(userID, albumID int64) error {
-	_, err := s.DB().Exec(`UPDATE users SET tg_album_id = ? WHERE id = ?`, albumID, userID)
-	return err
-}
-
-func (s *Store) SetUserTGDefaultOriginal(userID int64, orig bool) error {
-	u, err := s.GetUserByID(userID)
+func (s *Store) bindUserTelegram(ctx context.Context, token string, proof *TGBindProof, userID, chatID int64, tgUsername string) error {
+	if chatID == 0 {
+		return sql.ErrNoRows
+	}
+	// Keep the selected database active through the whole binding mutation.
+	// Migration must copy either all of it, or run before it on the new DB.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var opts *sql.TxOptions
+	lock := ""
+	if proof != nil {
+		if proof.conn == nil || proof.conn != s.db {
+			return sql.ErrNoRows
+		}
+		opts, lock = s.tgWriteOptions()
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
-	u.Preferences.TGDefaultOriginal = orig
-	raw, _ := json.Marshal(u.Preferences)
-	_, err = s.DB().Exec(`UPDATE users SET preferences_json = ? WHERE id = ?`, string(raw), userID)
+	defer tx.Rollback()
+	if proof != nil {
+		if err := verifyTGBotBinding(ctx, tx, s.driver, lock, token, *proof); err != nil {
+			return err
+		}
+	}
+	// A rebind (even to the same chat) must invalidate previous admin proofs.
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET tg_chat_id = 0, tg_username = '', tg_admin_revision = tg_admin_revision + 1 WHERE tg_chat_id = ? AND id <> ?`, chatID, userID); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE users SET tg_chat_id = ?, tg_username = ?, tg_admin_revision = tg_admin_revision + 1 WHERE id = ? AND status = 'active'`, chatID, strings.TrimPrefix(strings.TrimSpace(tgUsername), "@"), userID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UnbindUserTelegram(userID int64) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.db.Exec(`UPDATE users SET tg_chat_id = 0, tg_username = '', tg_album_id = 0, tg_admin_revision = tg_admin_revision + 1 WHERE id = ?`, userID)
 	return err
 }
 
@@ -122,10 +158,13 @@ func (s *Store) CreateUser(username, email, passwordHash, role string, quotaByte
 	prefRaw, _ := json.Marshal(pref)
 	now := time.Now().Unix()
 	allowOrigInt := 0
-	if allowOriginal || role == "admin" {
+	if allowOriginal {
 		allowOrigInt = 1
 	}
-	res, err := s.DB().Exec(
+	// Keep the insertion and readback on the same database during migration.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	res, err := s.db.Exec(
 		`INSERT INTO users (username, email, password_hash, role, quota_bytes, used_bytes, default_strategy_id, allow_original, tg_chat_id, tg_username, tg_album_id, status, preferences_json, created_at)
 		 VALUES (?, ?, ?, ?, ?, 0, 0, ?, 0, '', 0, 'active', ?, ?)`,
 		strings.TrimSpace(username), strings.TrimSpace(strings.ToLower(email)), passwordHash, role, quotaBytes, allowOrigInt, string(prefRaw), now,
@@ -133,62 +172,246 @@ func (s *Store) CreateUser(username, email, passwordHash, role string, quotaByte
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
-	return s.GetUserByID(id)
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return getUserByID(s.db, id)
 }
 
 func (s *Store) ListUsers() ([]model.User, error) {
-	rows, err := s.DB().Query(`SELECT ` + userSelectCols + ` FROM users ORDER BY id ASC`)
+	users, err := s.ListAdminUsers()
+	var list []model.User
+	for _, u := range users {
+		list = append(list, u.User)
+	}
+	return list, err
+}
+
+type AdminUser struct {
+	model.User
+	Revision int64 `json:"revision,string"`
+	// AllowOriginal includes the admin role. The editor needs the stored
+	// grant separately when changing an administrator back to a user.
+	OriginalGranted bool `json:"original_granted"`
+}
+
+func (s *Store) ListAdminUsers() ([]AdminUser, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`SELECT ` + userSelectCols + `, tg_target_revision, allow_original FROM users ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var list []model.User
+	var list []AdminUser
 	for rows.Next() {
-		u, err := scanUser(rows)
+		var revision int64
+		var grant int
+		u, err := scanUser(rows, &revision, &grant)
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, *u)
+		list = append(list, AdminUser{User: *u, Revision: revision, OriginalGranted: grant == 1})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	for i := range list {
-		_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, list[i].ID).Scan(&list[i].ImageCount)
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = ?`, list[i].ID).Scan(&list[i].ImageCount)
 	}
 	return list, nil
 }
 
-func (s *Store) UpdateUserPreferences(userID int64, pref model.UserPreferences, defaultStrategyID int64) error {
-	raw, _ := json.Marshal(pref)
-	_, err := s.DB().Exec(`UPDATE users SET preferences_json = ?, default_strategy_id = ? WHERE id = ?`, string(raw), defaultStrategyID, userID)
+var ErrAdminUserConflict = errors.New("admin user revision conflict")
+
+type AdminUserChanges struct {
+	Role, Status  *string
+	QuotaBytes    *int64
+	AllowOriginal *bool
+	PasswordHash  string
+}
+
+// UpdateAdminUser applies only explicitly requested changes. The same row
+// revision is advanced by Telegram writes, so neither interface can replace
+// changes committed since the other read the target.
+func (s *Store) UpdateAdminUser(ctx context.Context, actorID, userID, revision int64, changes AdminUserChanges) error {
+	if actorID <= 0 {
+		return ErrSettingsAdminRequired
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	opts, lock := s.tgWriteOptions()
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Serialize account changes with settings and Telegram mutations before
+	// locking actor or target rows. In SQLite take the writer lock first.
+	if s.driver == "sqlite" {
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET updated_at = updated_at WHERE k = 'system'`); err != nil {
+			return err
+		}
+	} else if s.driver == "mysql" {
+		var key string
+		if err := tx.QueryRowContext(ctx, `SELECT k FROM settings WHERE k = 'system'`+lock).Scan(&key); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	} else {
+		return errors.New("unsupported account transaction driver")
+	}
+	if err := requireActiveAdmin(ctx, tx, lock, actorID); err != nil {
+		return err
+	}
+	if s.driver == "mysql" {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('settings', 'users') AND ENGINE = 'InnoDB'`).Scan(&count); err != nil {
+			return err
+		}
+		if count != 2 {
+			return errors.New("account transaction requires InnoDB tables")
+		}
+	}
+	if err := updateAdminUser(ctx, tx, userID, revision, changes); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func updateAdminUser(ctx context.Context, conn interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, userID, revision int64, changes AdminUserChanges) error {
+	assignments := []string{`tg_target_revision = tg_target_revision + 1`}
+	var args []any
+	if changes.PasswordHash != "" {
+		assignments = append(assignments, `tg_admin_revision = tg_admin_revision + 1`, `password_hash = ?`)
+		args = append(args, changes.PasswordHash)
+	} else if changes.Role != nil || changes.Status != nil {
+		// MySQL reads earlier assignments when it evaluates later SET clauses.
+		assignments = append(assignments, `tg_admin_revision = tg_admin_revision + CASE WHEN role <> COALESCE(?, role) OR status <> COALESCE(?, status) THEN 1 ELSE 0 END`)
+		args = append(args, changes.Role, changes.Status)
+	}
+	if changes.AllowOriginal != nil {
+		assignments = append(assignments, `allow_original = CASE WHEN COALESCE(?, role) = 'admin' THEN 1 ELSE ? END`)
+		args = append(args, changes.Role, *changes.AllowOriginal)
+	}
+	if changes.Role != nil {
+		assignments = append(assignments, `role = ?`)
+		args = append(args, *changes.Role)
+	}
+	if changes.Status != nil {
+		assignments = append(assignments, `status = ?`)
+		args = append(args, *changes.Status)
+	}
+	if changes.QuotaBytes != nil {
+		assignments = append(assignments, `quota_bytes = ?`)
+		args = append(args, *changes.QuotaBytes)
+	}
+	if len(assignments) == 1 {
+		return errors.New("no account changes")
+	}
+	args = append(args, userID, revision)
+	res, err := conn.ExecContext(ctx, `UPDATE users SET `+strings.Join(assignments, ", ")+` WHERE id = ? AND tg_target_revision = ?`, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrAdminUserConflict
+	}
+	return nil
+}
+
+func (s *Store) UpdateUserPreferences(ctx context.Context, userID int64, patch map[string]any, defaultStrategyID *int64) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	opts, lock := s.tgWriteOptions()
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if s.driver == "sqlite" {
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET updated_at = updated_at WHERE k = 'system'`); err != nil {
+			return err
+		}
+	}
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT preferences_json FROM users WHERE id = ? AND status = 'active'`+lock, userID).Scan(&raw); err != nil {
+		return err
+	}
+	if len(patch) != 0 {
+		if err := mergeUserPreferences(ctx, tx, userID, raw, patch); err != nil {
+			return err
+		}
+	}
+	if defaultStrategyID != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET default_strategy_id = ? WHERE id = ?`, *defaultStrategyID, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// The caller holds the user-row lock (or SQLite writer lock) from reading raw
+// until commit. Preserve keys unknown to either interface.
+func mergeUserPreferences(ctx context.Context, tx *sql.Tx, userID int64, raw string, patch map[string]any) error {
+	prefs := map[string]json.RawMessage{}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &prefs); err != nil {
+			return err
+		}
+	}
+	if prefs == nil {
+		prefs = map[string]json.RawMessage{}
+	}
+	for key, value := range patch {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		prefs[key] = data
+	}
+	updated, err := json.Marshal(prefs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE users SET preferences_json = ? WHERE id = ?`, string(updated), userID)
 	return err
 }
 
 func (s *Store) UpdateUserPassword(userID int64, newHash string) error {
-	_, err := s.DB().Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.db.Exec(`UPDATE users SET password_hash = ?, tg_admin_revision = tg_admin_revision + 1, tg_target_revision = tg_target_revision + 1 WHERE id = ?`, newHash, userID)
 	return err
 }
 
 func (s *Store) AdminUpdateUser(userID int64, role, status string, quotaBytes int64, allowOriginal bool, newPassHash string) error {
-	allowInt := 0
-	if allowOriginal || role == "admin" {
-		allowInt = 1
-	}
-	if newPassHash != "" {
-		_, err := s.DB().Exec(`UPDATE users SET role = ?, status = ?, quota_bytes = ?, allow_original = ?, password_hash = ? WHERE id = ?`, role, status, quotaBytes, allowInt, newPassHash, userID)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var revision int64
+	if err := s.db.QueryRow(`SELECT tg_target_revision FROM users WHERE id = ?`, userID).Scan(&revision); err != nil {
 		return err
 	}
-	_, err := s.DB().Exec(`UPDATE users SET role = ?, status = ?, quota_bytes = ?, allow_original = ? WHERE id = ?`, role, status, quotaBytes, allowInt, userID)
-	return err
+	return updateAdminUser(context.Background(), s.db, userID, revision, AdminUserChanges{
+		Role: &role, Status: &status, QuotaBytes: &quotaBytes, AllowOriginal: &allowOriginal, PasswordHash: newPassHash,
+	})
 }
 
 func (s *Store) DeleteUser(userID int64) error {
-	_, err := s.DB().Exec(`DELETE FROM api_tokens WHERE user_id = ?`, userID)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.db.Exec(`DELETE FROM api_tokens WHERE user_id = ?`, userID)
 	if err != nil {
 		return err
 	}
-	_, err = s.DB().Exec(`DELETE FROM album_shares WHERE user_id = ?`, userID)
-	_, err = s.DB().Exec(`DELETE FROM albums WHERE user_id = ?`, userID)
-	_, err = s.DB().Exec(`DELETE FROM users WHERE id = ?`, userID)
+	_, err = s.db.Exec(`DELETE FROM album_shares WHERE user_id = ?`, userID)
+	_, err = s.db.Exec(`DELETE FROM albums WHERE user_id = ?`, userID)
+	_, err = s.db.Exec(`DELETE FROM users WHERE id = ?`, userID)
 	return err
 }
 
@@ -430,32 +653,122 @@ func (s *Store) UpdateAlbum(id, userID int64, name, desc string) error {
 }
 
 func (s *Store) DeleteAlbum(id, userID int64, isAdmin bool) error {
-	if !isAdmin {
-		var owner int64
-		if err := s.DB().QueryRow(`SELECT user_id FROM albums WHERE id = ?`, id).Scan(&owner); err != nil || owner != userID {
-			return fmt.Errorf("无权删除该相册")
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ctx := context.Background()
+	opts, lock := s.tgWriteOptions()
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if s.driver == "sqlite" {
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET updated_at = updated_at WHERE k = 'system'`); err != nil {
+			return err
 		}
 	}
-	_, _ = s.DB().Exec(`UPDATE images SET album_id = 0 WHERE album_id = ?`, id)
-	_, _ = s.DB().Exec(`DELETE FROM album_shares WHERE album_id = ?`, id)
-	_, err := s.DB().Exec(`DELETE FROM albums WHERE id = ?`, id)
-	return err
+	var owner int64
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM albums WHERE id = ?`, id).Scan(&owner); err != nil || (!isAdmin && owner != userID) {
+		return errors.New("相册不存在或无权删除")
+	}
+	// TG default-album changes and image inserts lock the user before the
+	// album. Deletion uses the same order and rechecks the album under lock.
+	var rowID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ?`+lock, owner).Scan(&rowID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM albums WHERE id = ? AND user_id = ?`+lock, id, owner).Scan(&rowID); err != nil {
+		return err
+	}
+	if s.driver == "mysql" {
+		for _, query := range []string{`SELECT id FROM images WHERE id = 0`, `SELECT id FROM album_shares WHERE id = 0`} {
+			if err := tx.QueryRowContext(ctx, query).Scan(&rowID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+			AND TABLE_NAME IN ('users', 'albums', 'images', 'album_shares') AND ENGINE = 'InnoDB'`).Scan(&count); err != nil {
+			return err
+		}
+		if count != 4 {
+			return errors.New("album deletion requires InnoDB tables")
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE images SET album_id = 0 WHERE album_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM album_shares WHERE album_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET tg_album_id = 0 WHERE id = ? AND tg_album_id = ?`, owner, id); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM albums WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateAlbumShare(albumID, userID int64, passHash string, expiresAt int64) (*model.AlbumShare, error) {
 	code := RandomSlug(10)
 	now := time.Now().Unix()
-	res, err := s.DB().Exec(
+	ctx := context.Background()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tx, err := s.beginAlbumReferenceWrite(ctx, albumID, userID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO album_shares (album_id, user_id, code, password_hash, expires_at, views, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)`,
 		albumID, userID, code, passHash, expiresAt, now,
 	)
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &model.AlbumShare{
 		ID: id, AlbumID: albumID, UserID: userID, Code: code, HasPassword: passHash != "", ExpiresAt: expiresAt, Views: 0, CreatedAt: now,
 	}, nil
+}
+
+// The caller holds the Store read lock. These writers acquire only the album
+// lock and never request a user row afterwards.
+func (s *Store) beginAlbumReferenceWrite(ctx context.Context, albumID, userID int64, isAdmin bool) (*sql.Tx, error) {
+	opts, lock := s.tgWriteOptions()
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if albumID == 0 {
+		return tx, nil
+	}
+	if s.driver == "sqlite" {
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET updated_at = updated_at WHERE k = 'system'`); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+	}
+	var owner int64
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM albums WHERE id = ?`+lock, albumID).Scan(&owner); err != nil || (!isAdmin && owner != userID) {
+		tx.Rollback()
+		return nil, errors.New("相册不存在或无权操作")
+	}
+	return tx, nil
 }
 
 func (s *Store) ListAlbumShares(userID int64) ([]model.AlbumShare, error) {
@@ -549,22 +862,67 @@ LEFT JOIN users u ON u.id = i.user_id
 // ErrImageCommitUnknown means the driver could not confirm the commit.
 // Retain the objects for reconciliation rather than deleting a potentially live image.
 var ErrImageCommitUnknown = errors.New("无法确认图片是否已保存，请检查图库后再试")
+var ErrOriginalPermissionChanged = errors.New("原图上传权限已变化，请重新选择上传方式")
 
 func (s *Store) InsertImage(img *model.Image) error {
 	return s.InsertImageContext(context.Background(), img)
 }
 
 func (s *Store) InsertImageContext(ctx context.Context, img *model.Image) error {
-	tx, err := s.DB().BeginTx(ctx, nil)
+	return s.insertImage(ctx, img, nil, false)
+}
+
+func (s *Store) InsertUploadImage(ctx context.Context, img *model.Image, original bool) error {
+	return s.insertImage(ctx, img, nil, original)
+}
+
+func (s *Store) InsertTGImage(ctx context.Context, img *model.Image, account TGAccount, original bool) error {
+	return s.insertImage(ctx, img, &account, original)
+}
+
+func (s *Store) insertImage(ctx context.Context, img *model.Image, account *TGAccount, original bool) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	opts, lock := s.tgWriteOptions()
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if account != nil {
+		cfg, u, err := s.lockTGAccount(ctx, tx, lock, *account)
+		if err != nil {
+			return err
+		}
+		if img.UserID != u.ID {
+			return sql.ErrNoRows
+		}
+		if original && !cfg.AllowsOriginal(u) {
+			return ErrOriginalPermissionChanged
+		}
+	} else if original {
+		if err := s.lockOriginalUploadPermission(ctx, tx, lock, img.UserID); err != nil {
+			return err
+		}
+	}
+	if (account != nil || original) && s.driver == "mysql" {
+		// Acquire the table metadata lock before checking the storage engine.
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM images WHERE id = 0 FOR UPDATE`)
+		if err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := s.requireTGImagesInnoDB(ctx, tx); err != nil {
+			return err
+		}
+	}
 	// Charge only the stored bytes, but enforce both original and output limits
 	// against the current balance. Roll back the debit if the insert fails.
 	if img.UserID > 0 {
 		result, err := tx.ExecContext(ctx, `UPDATE users SET used_bytes = used_bytes + ?
-			WHERE id = ? AND (quota_bytes <= 0 OR quota_bytes - used_bytes >= ?)`,
+			WHERE id = ? AND status = 'active' AND (quota_bytes <= 0 OR quota_bytes - used_bytes >= ?)`,
 			img.SizeBytes, img.UserID, max(img.OriginSizeBytes, img.SizeBytes))
 		if err != nil {
 			return err
@@ -574,7 +932,13 @@ func (s *Store) InsertImageContext(ctx context.Context, img *model.Image) error 
 			return err
 		}
 		if n != 1 {
-			return fmt.Errorf("您的存储配额不足或用户不存在")
+			return fmt.Errorf("您的存储配额不足或账号不可用")
+		}
+	}
+	if img.AlbumID != 0 {
+		var album int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM albums WHERE id = ? AND user_id = ?`+lock, img.AlbumID, img.UserID).Scan(&album); err != nil {
+			return err
 		}
 	}
 	res, err := tx.ExecContext(ctx,
@@ -601,6 +965,52 @@ func (s *Store) InsertImageContext(ctx context.Context, img *model.Image) error 
 		return ErrImageCommitUnknown
 	}
 	img.ID = id
+	return nil
+}
+
+// Take settings before the user row, matching settings and Telegram writes.
+// On SQLite acquire the write lock before reading either value.
+func (s *Store) lockOriginalUploadPermission(ctx context.Context, tx *sql.Tx, lock string, userID int64) error {
+	if userID <= 0 {
+		return ErrOriginalPermissionChanged
+	}
+	if lock == "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET updated_at = updated_at WHERE k = 'system'`); err != nil {
+			return err
+		}
+	}
+	var snap SettingsSnapshot
+	readErr := tx.QueryRowContext(ctx, `SELECT v FROM settings WHERE k = 'system'`+lock).Scan(&snap.raw)
+	if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
+		return readErr
+	}
+	snap.exists = readErr == nil
+	cfg, err := decodeSettings(snap)
+	if err != nil {
+		return err
+	}
+	var u model.User
+	var grant int
+	err = tx.QueryRowContext(ctx, `SELECT role, status, allow_original FROM users WHERE id = ?`+lock, userID).Scan(&u.Role, &u.Status, &grant)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrOriginalPermissionChanged
+	}
+	if err != nil {
+		return err
+	}
+	u.AllowOriginal = grant == 1
+	if u.Status != "active" || !cfg.AllowsOriginal(&u) {
+		return ErrOriginalPermissionChanged
+	}
+	if s.driver == "mysql" {
+		var engines int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('settings', 'users') AND ENGINE = 'InnoDB'`).Scan(&engines); err != nil {
+			return err
+		}
+		if engines != 2 {
+			return ErrOriginalPermissionChanged
+		}
+	}
 	return nil
 }
 
@@ -696,22 +1106,40 @@ func (s *Store) BatchUpdateImages(keys []string, userID int64, isAdmin bool, set
 		args = append(args, userID)
 	}
 
+	ctx := context.Background()
+	var albumID int64
 	if setAlbum != nil {
-		updArgs := append([]any{*setAlbum}, args...)
-		if _, err := s.DB().Exec(`UPDATE images SET album_id = ? WHERE `+cond, updArgs...); err != nil {
+		albumID = *setAlbum
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tx, err := s.beginAlbumReferenceWrite(ctx, albumID, userID, isAdmin)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if setAlbum != nil {
+		updArgs := append([]any{albumID}, args...)
+		if _, err := tx.ExecContext(ctx, `UPDATE images SET album_id = ? WHERE `+cond, updArgs...); err != nil {
 			return err
 		}
 	}
 	if setVisibility != nil && (*setVisibility == "public" || *setVisibility == "private") {
 		updArgs := append([]any{*setVisibility}, args...)
-		if _, err := s.DB().Exec(`UPDATE images SET visibility = ? WHERE `+cond, updArgs...); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE images SET visibility = ? WHERE `+cond, updArgs...); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) ImagesForMutation(keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
+	return imagesForMutation(s.DB(), keys, userID, isAdmin)
+}
+
+func imagesForMutation(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -727,7 +1155,7 @@ func (s *Store) ImagesForMutation(keys []string, userID int64, isAdmin bool) ([]
 		args = append(args, userID)
 	}
 
-	rows, err := s.DB().Query(imageSelectBase+" WHERE "+cond, args...)
+	rows, err := q.Query(imageSelectBase+" WHERE "+cond+" ORDER BY i.user_id, i.id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -745,17 +1173,68 @@ func (s *Store) ImagesForMutation(keys []string, userID int64, isAdmin bool) ([]
 }
 
 func (s *Store) PopImagesForDelete(keys []string, userID int64, isAdmin bool) ([]model.Image, error) {
-	targets, err := s.ImagesForMutation(keys, userID, isAdmin)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	for _, img := range targets {
-		_, _ = s.DB().Exec(`DELETE FROM images WHERE id = ?`, img.ID)
-		if img.UserID > 0 {
-			s.AdjustUserUsedBytes(img.UserID, -img.SizeBytes)
+	defer tx.Rollback()
+	targets, err := imagesForMutation(tx, keys, userID, isAdmin)
+	if err != nil || len(targets) == 0 {
+		return nil, err
+	}
+	if s.driver == "mysql" {
+		// The selection above holds metadata locks for both tables.
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('users','images') AND ENGINE = 'InnoDB'`).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n != 2 {
+			return nil, errors.New("删除图片需要事务支持")
 		}
 	}
-	return targets, nil
+	removed := targets[:0]
+	var lockedOwner int64
+	for _, img := range targets {
+		// Match the Bot's user-before-image lock order, including admin batches.
+		if s.driver == "mysql" && img.UserID > 0 && img.UserID != lockedOwner {
+			err := tx.QueryRow(`SELECT id FROM users WHERE id = ? FOR UPDATE`, img.UserID).Scan(&lockedOwner)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
+		if err := deleteImageAndRefund(ctx, tx, img); errors.Is(err, sql.ErrNoRows) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		removed = append(removed, img)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return removed, nil
+}
+
+// Only the transaction that removed this image may refund it or schedule cleanup.
+func deleteImageAndRefund(ctx context.Context, tx *sql.Tx, img model.Image) error {
+	res, err := tx.ExecContext(ctx, `DELETE FROM images WHERE id = ? AND user_id = ? AND img_key = ? AND size_bytes = ? AND stored_path = ? AND strategy_id = ?`, img.ID, img.UserID, img.Key, img.SizeBytes, img.StoredPath, img.StrategyID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return sql.ErrNoRows
+	}
+	if img.UserID > 0 {
+		_, err = tx.ExecContext(ctx, `UPDATE users SET used_bytes = CASE WHEN used_bytes < ? THEN 0 ELSE used_bytes - ? END WHERE id = ?`, img.SizeBytes, img.SizeBytes, img.UserID)
+	}
+	return err
 }
 
 // PopExpiredGuestImages returns and deletes guest images (user_id = 0) older than cutoffUnix.

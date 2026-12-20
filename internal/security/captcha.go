@@ -1,16 +1,26 @@
 package security
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/math/fixed"
 )
 
 type captchaEntry struct {
@@ -59,61 +69,55 @@ func (m *CaptchaManager) cleanupLocked(now int64) {
 	}
 }
 
-// GenerateBuiltin creates a zero-dependency SVG graphic captcha challenge.
-func (m *CaptchaManager) GenerateBuiltin() (id string, svgDataURL string) {
+// GenerateBuiltin sends only raster pixels, not answer text or glyph labels.
+func (m *CaptchaManager) GenerateBuiltin() (id string, pngDataURL string) {
 	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	code := make([]byte, 4)
 	for i := range code {
 		code[i] = chars[randInt(len(chars))]
 	}
-	ans := string(code)
+	img := drawCaptcha(code)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return "", ""
+	}
 	id = randID(18)
 
 	now := time.Now().Unix()
 	m.mu.Lock()
 	m.cleanupLocked(now)
 	m.items[id] = captchaEntry{
-		answer:    strings.ToLower(ans),
+		answer:    strings.ToLower(string(code)),
 		expiresAt: now + 300, // 5 minutes
 	}
 	m.mu.Unlock()
 
-	colors := []string{"#4f46e5", "#0891b2", "#7c3aed", "#059669", "#db2777", "#d97706"}
-	var sb strings.Builder
-	sb.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" width="132" height="42" viewBox="0 0 132 42">`)
-	sb.WriteString(`<rect width="132" height="42" rx="8" fill="#f1f5f9"/>`)
+	return id, "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
 
-	// Interference Bezier curves
-	for i := 0; i < 4; i++ {
-		c := colors[randInt(len(colors))]
-		sb.WriteString(fmt.Sprintf(
-			`<path d="M%d %d Q %d %d, %d %d" stroke="%s" stroke-width="1.4" stroke-opacity="0.45" fill="none"/>`,
-			randInt(25), randInt(42), 40+randInt(50), randInt(42), 105+randInt(27), randInt(42), c,
-		))
+func drawCaptcha(code []byte) *image.RGBA {
+	const width, height = 132, 42
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{241, 245, 249, 255}), image.Point{}, draw.Src)
+	ink := []color.RGBA{{67, 56, 202, 255}, {14, 116, 144, 255}, {109, 40, 217, 255}, {4, 120, 87, 255}}
+	for i, ch := range code {
+		glyph := image.NewRGBA(image.Rect(0, 0, 8, 14))
+		d := font.Drawer{Dst: glyph, Src: image.NewUniform(ink[randInt(len(ink))]), Face: basicfont.Face7x13, Dot: fixed.P(0, 11)}
+		d.DrawString(string(ch))
+		x, y := 15+i*26+randInt(7), 4+randInt(9)
+		xdraw.NearestNeighbor.Scale(img, image.Rect(x, y, x+16+randInt(4), y+28), glyph, glyph.Bounds(), draw.Over, nil)
 	}
-	// Speckle dots
-	for i := 0; i < 18; i++ {
-		c := colors[randInt(len(colors))]
-		sb.WriteString(fmt.Sprintf(
-			`<circle cx="%d" cy="%d" r="1.2" fill="%s" fill-opacity="0.4"/>`,
-			randInt(130), randInt(40), c,
-		))
+	line := color.RGBA{148, 163, 184, 255}
+	for range 3 {
+		y0, y1 := randInt(height), randInt(height)
+		for x := range width {
+			img.SetRGBA(x, y0+(y1-y0)*x/width, line)
+		}
 	}
-	// Rotated characters
-	for i, ch := range ans {
-		x := 18 + i*26 + randInt(5)
-		y := 27 + randInt(6) - 3
-		rot := randInt(34) - 17
-		c := colors[randInt(len(colors))]
-		sb.WriteString(fmt.Sprintf(
-			`<text x="%d" y="%d" fill="%s" font-family="monospace, sans-serif" font-size="22" font-weight="bold" transform="rotate(%d %d %d)">%c</text>`,
-			x, y, c, rot, x, y-6, ch,
-		))
+	for range 40 {
+		img.SetRGBA(randInt(width), randInt(height), line)
 	}
-	sb.WriteString(`</svg>`)
-
-	b64 := base64.StdEncoding.EncodeToString([]byte(sb.String()))
-	return id, "data:image/svg+xml;base64," + b64
+	return img
 }
 
 // VerifyBuiltin consumes and checks a single-use captcha ID.

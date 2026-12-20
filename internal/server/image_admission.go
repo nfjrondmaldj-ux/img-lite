@@ -21,6 +21,7 @@ type imageAdmission struct {
 	active      chan struct{}
 	admission   sync.Mutex
 	states      sync.Map
+	rejections  uploadRejections
 }
 
 func (s *Server) imageGate() *imageAdmission {

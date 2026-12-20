@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   UploadCloud, Images, KeyRound, Settings, LogOut, Sun, Moon, Monitor,
   Image as ImageIcon, LogIn
@@ -33,8 +33,15 @@ const emailVerifyRequired = ref(false)
 const tgBotEnabled = ref(false)
 const tgBotUsername = ref('')
 const user = ref(null)
+const loggingOut = ref(false)
+const sessionInvalid = ref(false)
 const strategies = ref([])
 const stats = ref(null)
+let bootstrapSequence = 0
+let preferenceSession
+const resetPreferenceSession = () => { preferenceSession = { pending: Promise.resolve(), version: 0, savedAt: new Map() } }
+resetPreferenceSession()
+watch(() => user.value?.id, resetPreferenceSession, { flush: 'sync' })
 
 const currentTab = ref('upload') // 'upload' | 'gallery' | 'tokens' | 'admin' | 'login'
 const themeMode = ref(localStorage.getItem('imglite_theme') || 'system')
@@ -58,10 +65,15 @@ function cycleTheme() {
   applyTheme(next)
 }
 
-async function loadBootstrap() {
-  bootLoading.value = true
+async function loadBootstrap(showLoading = true) {
+  if (loggingOut.value) return
+  const request = ++bootstrapSequence
+  const scope = preferenceSession
+  const version = scope.version
+  if (showLoading) bootLoading.value = true
   try {
     const res = await apiFetch('/api/app/bootstrap')
+    if (request !== bootstrapSequence) return
     initialized.value = res.initialized
     siteName.value = res.site_name || 'Img-Lite 图床'
     document.title = siteName.value
@@ -81,33 +93,100 @@ async function loadBootstrap() {
     emailVerifyRequired.value = !!res.email_verify_required
     tgBotEnabled.value = !!res.tg_bot_enabled
     tgBotUsername.value = res.tg_bot_username || ''
-    user.value = res.user
+    sessionInvalid.value = !!res.session_invalid
+    if (user.value?.id !== res.user?.id) stats.value = null
+    const incoming = res.user
+    const current = user.value
+    if (incoming && current?.id === incoming.id && scope === preferenceSession && scope.version !== version) {
+      // Apply current roles/settings from bootstrap, but not snapshots of
+      // preference fields confirmed after this request was issued.
+      const next = { ...incoming, preferences: { ...incoming.preferences } }
+      if (scope.savedAt.get('default_strategy_id') > version) next.default_strategy_id = current.default_strategy_id
+      for (const key of ['default_format', 'auto_copy']) {
+        if (scope.savedAt.get(key) > version) next.preferences[key] = current.preferences?.[key]
+      }
+      user.value = next
+    } else {
+      user.value = incoming
+    }
     strategies.value = res.strategies || []
     if (res.user) {
       refreshStats()
       if (currentTab.value === 'login') currentTab.value = 'upload'
     }
   } catch (e) {
-    notify(e.message, 'error')
+    if (request === bootstrapSequence) notify(e.message, 'error')
   } finally {
-    bootLoading.value = false
+    if (request === bootstrapSequence) bootLoading.value = false
   }
 }
 
-async function refreshStats() {
-  if (!user.value) return
-  try {
-    stats.value = await apiFetch('/api/app/stats')
-  } catch (_) {}
-}
-
-async function logout() {
-  await apiFetch('/api/app/logout', { method: 'POST' })
+function onUploadSessionInvalid() {
+  bootstrapSequence++
+  bootLoading.value = false
+  sessionInvalid.value = true
   user.value = null
   stats.value = null
   canUploadOriginal.value = false
   currentTab.value = 'upload'
-  notify('已安全退出')
+}
+
+function saveUploadPreferences(body) {
+  const scope = preferenceSession
+  const id = user.value?.id
+  const current = () => id && scope === preferenceSession && user.value?.id === id && !loggingOut.value
+  const pending = scope.pending.then(async () => {
+    if (!current()) throw new Error('登录状态已变化')
+    const updated = await apiFetch('/api/app/profile/preferences', { method: 'PUT', body })
+    if (!current() || updated?.id !== id) throw new Error('无法确认偏好已保存')
+    const existing = user.value
+    const next = { ...existing, preferences: { ...existing.preferences } }
+    const version = ++scope.version
+    if (Object.hasOwn(body, 'default_strategy_id')) {
+      next.default_strategy_id = updated.default_strategy_id
+      scope.savedAt.set('default_strategy_id', version)
+    }
+    for (const key of ['default_format', 'auto_copy']) {
+      if (Object.hasOwn(body.preferences || {}, key)) {
+        next.preferences[key] = updated.preferences?.[key]
+        scope.savedAt.set(key, version)
+      }
+    }
+    user.value = next
+    return updated
+  })
+  scope.pending = pending.catch(() => {})
+  return pending
+}
+
+async function refreshStats() {
+  const id = user.value?.id
+  if (!id || loggingOut.value) return
+  try {
+    const result = await apiFetch('/api/app/stats')
+    if (user.value?.id === id && !loggingOut.value) stats.value = result
+  } catch (_) {}
+}
+
+async function logout() {
+  if (loggingOut.value) return
+  bootstrapSequence++
+  loggingOut.value = true
+  resetPreferenceSession()
+  try {
+    // Dispose the upload scope before any request can change the session cookie.
+    await nextTick()
+    await apiFetch('/api/app/logout', { method: 'POST' })
+    user.value = null
+    stats.value = null
+    canUploadOriginal.value = false
+    currentTab.value = 'upload'
+    notify('已安全退出')
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    loggingOut.value = false
+  }
 }
 
 onMounted(() => {
@@ -146,7 +225,7 @@ onMounted(() => {
 
   <!-- 4. Low-Profile Private Login Gate -->
   <AuthView
-    v-else-if="(!user && !allowGuestUpload) || currentTab === 'login'"
+    v-else-if="sessionInvalid || (!user && !allowGuestUpload) || currentTab === 'login'"
     :site-name="siteName"
     :allow-register="allowRegister"
     :require-invite="requireInvite"
@@ -154,7 +233,9 @@ onMounted(() => {
     :captcha-on-register="captchaOnRegister"
     :turnstile-site-key="turnstileSiteKey"
     :email-verify-required="emailVerifyRequired"
+    :session-invalid="sessionInvalid"
     @authenticated="loadBootstrap"
+    @session-cleared="loadBootstrap"
   />
 
   <!-- 5. Main Workspace Shell -->
@@ -213,7 +294,7 @@ onMounted(() => {
             <Monitor v-else class="w-4 h-4" />
           </button>
 
-          <button v-if="user" @click="logout" class="px-2.5 py-1.5 rounded-xl hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs text-slate-600 dark:text-slate-300 hover:text-rose-600 inline-flex items-center gap-1 transition" title="退出登录">
+          <button v-if="user" :disabled="loggingOut" @click="logout" class="px-2.5 py-1.5 rounded-xl hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs text-slate-600 dark:text-slate-300 hover:text-rose-600 inline-flex items-center gap-1 transition" title="退出登录">
             <LogOut class="w-3.5 h-3.5" />
             <span class="hidden sm:inline">{{ user.username }}</span>
           </button>
@@ -226,9 +307,10 @@ onMounted(() => {
 
     <main class="flex-1 max-w-6xl w-full mx-auto px-4 py-6">
       <UploadView
-        v-if="currentTab === 'upload'"
+        v-if="currentTab === 'upload' && !loggingOut"
         :user="user"
         :strategies="strategies"
+        :save-preferences="saveUploadPreferences"
         :default-webp="convertToWebp"
         :default-watermark="watermarkEnabled"
         :can-upload-original="canUploadOriginal"
@@ -237,6 +319,7 @@ onMounted(() => {
         :captcha-on-guest-upload="captchaOnGuestUpload"
         :turnstile-site-key="turnstileSiteKey"
         @uploaded="refreshStats"
+        @session-invalid="onUploadSessionInvalid"
       />
       <GalleryView
         v-else-if="currentTab === 'gallery' && user"
@@ -255,7 +338,8 @@ onMounted(() => {
       />
       <AdminView
         v-else-if="currentTab === 'admin' && user?.role === 'admin'"
-        @settings-updated="loadBootstrap"
+        :key="user.id"
+        @settings-updated="loadBootstrap(false)"
       />
     </main>
   </div>

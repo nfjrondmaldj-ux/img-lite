@@ -76,6 +76,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/app/admin/proxy/preview", s.handleProxyPreview)
 	mux.HandleFunc("POST /api/app/admin/proxy/cloudflare", s.handleProxyUpdate)
 	mux.HandleFunc("PUT /api/app/admin/settings", s.handleAdminSaveSettings)
+	mux.HandleFunc("PUT /api/app/admin/tg/policy", s.handleTGAdminPolicy)
+	mux.HandleFunc("POST /api/app/admin/tg/confirm", s.handleTGAdminConfirm)
 	mux.HandleFunc("POST /api/app/admin/test-smtp", s.handleAdminTestSMTP)
 	mux.HandleFunc("POST /api/app/admin/test-aimod", s.handleAdminTestAIMod)
 	mux.HandleFunc("POST /api/app/admin/watermark-logo", s.handleAdminUploadWatermarkLogo)
