@@ -666,7 +666,7 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	format, _, preflightErr := preflight(raw, opts.Limits)
+	format, cfg, preflightErr := preflight(raw, opts.Limits)
 	if preflightErr != nil {
 		return nil, preflightErr
 	}
@@ -678,12 +678,31 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 	var err error
 	orient := 1
 	if format == "gif" {
-		g, err := gif.DecodeAll(bytes.NewReader(raw))
-		if err != nil {
-			return nil, fmt.Errorf("%w：GIF 解码失败", ErrImageFormat)
+		limits := opts.Limits
+		if limits == (Limits{}) {
+			limits = DefaultLimits()
 		}
-		decoded = g.Image[0]
-		if len(g.Image) > 1 {
+		// Reuse the global header and each frame's own extensions/local palette.
+		// gif.Decode stops after one image. Never keep a slice of decoded frames.
+		frames := 0
+		err = walkGIF(raw, cfg, limits.forGIF(), func(header, frame []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			img, e := gif.Decode(io.MultiReader(bytes.NewReader(header), bytes.NewReader(frame)))
+			if e != nil {
+				return fmt.Errorf("%w：GIF 解码失败", ErrImageFormat)
+			}
+			if frames == 0 {
+				decoded = img
+			}
+			frames++
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if frames > 1 {
 			if inspect != nil {
 				if err := inspect(decoded); err != nil {
 					return nil, err
@@ -701,8 +720,8 @@ func ProcessImageContext(ctx context.Context, raw []byte, opts ProcessOptions, i
 				ThumbWebP:  thumbBytes,
 				MimeType:   "image/gif",
 				Extension:  "gif",
-				Width:      g.Config.Width,
-				Height:     g.Config.Height,
+				Width:      cfg.Width,
+				Height:     cfg.Height,
 				MD5:        m5,
 				SHA1:       s1,
 				IsAnimated: true,

@@ -15,6 +15,10 @@ var eco = model.ImageResources{Mode: "eco", MaxPixels: 8_000_000, MaxSide: 4096,
 var balanced = model.ImageResources{Mode: "balanced", MaxPixels: 16_000_000, MaxSide: 6144, MemoryMiB: 576, QueueSize: 2, WaitSeconds: 2}
 
 func validResources(c model.ImageResources) bool {
+	// Both absent is the v1.0.8 profile. Partial overrides are invalid.
+	if (c.GIFFrames != 0 || c.GIFWork != 0) && (c.GIFFrames < 1 || c.GIFFrames > imaging.GIFFrameCeiling || c.GIFWork < 1 || c.GIFWork > imaging.GIFWorkCeiling) {
+		return false
+	}
 	if c.QueueSize < 0 || c.QueueSize > 2 || c.WaitSeconds < 1 || c.WaitSeconds > 30 {
 		return false
 	}
@@ -43,6 +47,10 @@ func imageResources(cfg model.SystemSettings) model.ImageResources {
 
 func imageLimits(c model.ImageResources) imaging.Limits {
 	l := imaging.DefaultLimits()
+	if c.GIFFrames != 0 {
+		l.MaxGIFFrames = c.GIFFrames
+		l.MaxGIFWork = c.GIFWork
+	}
 	l.MaxSide = c.MaxSide
 	l.MaxPixels = c.MaxPixels
 	l.MaxMemory = uint64(c.MemoryMiB) << 20
@@ -91,6 +99,10 @@ func (s *Server) handleImageResources(w http.ResponseWriter, r *http.Request) {
 			writeAppErr(w, 409, "图片处理配置已变化，请刷新后重新核对")
 			return
 		}
+		if c.GIFFrames > 0 && req.Config.GIFFrames == 0 && validResources(c) {
+			writeAppErr(w, 400, "请刷新后核对 GIF 参数")
+			return
+		}
 		c = req.Config
 		cfg.ImageResources = c
 		cfg.InvalidImageResources = nil
@@ -108,7 +120,7 @@ func (s *Server) handleImageResources(w http.ResponseWriter, r *http.Request) {
 	g := s.imageGate()
 	active := len(g.active)
 	writeAppOK(w, map[string]any{
-		"config": c, "revision": revision, "invalid": invalid, "profiles": []model.ImageResources{eco, balanced}, "max_custom": balanced,
+		"gif_supported": true, "config": c, "revision": revision, "invalid": invalid, "profiles": []model.ImageResources{eco, balanced}, "max_custom": balanced,
 		"active": active, "waiting": max(0, len(g.inflight)-active),
 		"max_upload_size_mb": uploadByteLimit(cfg, admin) >> 20, "guest_max_upload_mb": uploadByteLimit(cfg, nil) >> 20,
 	})

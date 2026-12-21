@@ -10,15 +10,21 @@ const busy = ref(false)
 const error = ref('')
 const message = ref('')
 const profiles = computed(() => current.value?.profiles || [])
+const gifEnabled = computed(() => current.value?.gif_supported || current.value?.config.gif_frames != null)
+const gifEco = { gif_frames: 100, gif_work: 24000000 }
+const gifBalanced = { gif_frames: 300, gif_work: 100000000 }
+function gifValues(c) {
+  return { gif_frames: c.gif_frames ?? gifEco.gif_frames, gif_work: c.gif_work ?? gifEco.gif_work }
+}
 const pending = computed(() => {
   const { mode, queue_size, wait_seconds } = draft
   const profile = mode === 'custom' ? draft : profiles.value.find(p => p.mode === mode)
   if (!profile) return null
   const { max_pixels, max_side, memory_mib } = profile
-  return { mode, max_pixels, max_side, memory_mib, queue_size, wait_seconds }
+  return { mode, max_pixels, max_side, memory_mib, queue_size, wait_seconds, ...(gifEnabled.value ? gifValues(draft) : {}) }
 })
 const dirty = computed(() => current.value && (!pending.value ||
-  Object.keys(pending.value).some(key => pending.value[key] !== current.value.config[key])))
+  Object.keys(pending.value).some(key => pending.value[key] !== (current.value.config[key] ?? gifEco[key]))))
 
 const draftRevision = ref('')
 const stale = computed(() => current.value && draftRevision.value !== current.value.revision)
@@ -31,6 +37,10 @@ const fields = computed(() => {
   ]
   return [
     ...(draft.mode === 'custom' ? custom : []),
+    ...(gifEnabled.value ? [
+      { key: 'gif_frames', label: 'GIF 帧数', min: 1, max: gifBalanced.gif_frames },
+      { key: 'gif_work', label: 'GIF 累计画布像素', min: 1, max: gifBalanced.gif_work }
+    ] : []),
     { key: 'queue_size', label: '排队数（0 不排队）', min: 0, max: 2 },
     { key: 'wait_seconds', label: '等待时间（秒）', min: 1, max: 30 }
   ]
@@ -42,12 +52,12 @@ const valid = computed(() => pending.value && fields.value.every(({ key, min, ma
 const canSave = computed(() => draftRevision.value && !stale.value && (dirty.value || current.value.invalid === true) && valid.value)
 
 function reset() {
-  Object.assign(draft, current.value.config)
+  Object.assign(draft, gifEco, current.value.config)
   draftRevision.value = current.value.revision
   error.value = message.value = ''
 }
 function restoreLegacy() {
-  Object.assign(draft, { mode: 'eco', queue_size: 2, wait_seconds: 2 })
+  Object.assign(draft, gifEco, { mode: 'eco', queue_size: 2, wait_seconds: 2 })
 }
 
 const trial = reactive({ width: 1920, height: 1080, bytes: 1048576 })
@@ -58,7 +68,7 @@ const estimate = computed(() => {
 })
 
 function describe(c) {
-  return `${labels[c.mode] || c.mode} · ${c.max_pixels.toLocaleString()} 像素 · 最长边 ${c.max_side} px · ${c.memory_mib} MiB · 队列 ${c.queue_size} · 等待 ${c.wait_seconds} 秒`
+  return `${labels[c.mode] || c.mode} · ${c.max_pixels.toLocaleString()} 像素 · 最长边 ${c.max_side} px · ${c.memory_mib} MiB · 队列 ${c.queue_size} · 等待 ${c.wait_seconds} 秒` + (gifEnabled.value ? ` · GIF ${gifValues(c).gif_frames} 帧 / ${gifValues(c).gif_work.toLocaleString()} 累计像素` : '')
 }
 
 async function request(body) {
@@ -108,6 +118,14 @@ onMounted(load)
           </label>
           <span v-if="!profiles.some(p => p.mode === 'high')" class="text-slate-500 dark:text-slate-400">4000 万像素未开放</span>
           <label><input type="radio" name="mode" v-model="draft.mode" value="custom" /> 自定义</label>
+        </div>
+        <div v-if="gifEnabled" class="space-y-2 border-t border-slate-200 dark:border-slate-700 pt-3">
+          <h4 class="font-semibold">GIF 动图（独立设置）</h4>
+          <div class="flex flex-wrap gap-3 text-indigo-700 dark:text-indigo-300">
+            <button type="button" @click="Object.assign(draft, gifEco)">节能 · 100 帧 / 2400 万</button>
+            <button type="button" @click="Object.assign(draft, gifBalanced)">均衡 · 300 帧 / 1 亿</button>
+          </div>
+          <p>可直接自定义下方两项。累计画布像素 = 宽 × 高 × 帧数。仍受文件、画布（最多 800 万像素、最长边 4096）及内存预算限制。动图保留原文件，缩略图取首帧。</p>
         </div>
         <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <label v-for="field in fields" :key="field.key">

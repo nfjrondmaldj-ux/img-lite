@@ -29,6 +29,23 @@ async function render(name, init, props = {}) {
   return { ...state, html }
 }
 
+
+test('GIF limits are independent of the static preset and checked before saving', async t => {
+  const data = { ...snapshot, config: { ...config, gif_frames: 100, gif_work: 24000000 } }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data }))
+  const state = await render('ImageResources', s => s.load())
+  assert.match(state.html, /GIF/)
+  state.draft.gif_frames = 300
+  state.draft.gif_work = 100000000
+  assert.equal(state.pending.value.gif_frames, 300)
+  assert.equal(state.pending.value.mode, 'eco')
+  assert.ok(state.canSave.value)
+  state.draft.gif_frames++
+  assert.ok(!state.canSave.value)
+  state.restoreLegacy()
+  assert.equal(state.pending.value.gif_work, 24000000)
+})
+
 const eco = { mode: 'eco', max_pixels: 8000000, max_side: 4096, memory_mib: 320 }
 const balanced = { mode: 'balanced', max_pixels: 16000000, max_side: 6144, memory_mib: 576 }
 const config = { ...eco, queue_size: 2, wait_seconds: 2 }

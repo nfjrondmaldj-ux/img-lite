@@ -54,15 +54,19 @@ func inspectGeometry(w, h, rawBytes int, limits Limits) error {
 	return nil
 }
 
-// GIF decoding retains all frames. Larger static upload budgets must not
-// increase either the canvas or the cumulative cost of an animation.
+const (
+	GIFFrameCeiling = 300
+	GIFWorkCeiling  = 100_000_000
+)
+
+// GIF has independent animation limits. Keep the legacy canvas and memory caps.
 func (l Limits) forGIF() Limits {
 	d := DefaultLimits()
 	l.MaxSide = min(l.MaxSide, d.MaxSide)
 	l.MaxPixels = min(l.MaxPixels, d.MaxPixels)
 	l.MaxMemory = min(l.MaxMemory, d.MaxMemory)
-	l.MaxGIFFrames = min(l.MaxGIFFrames, d.MaxGIFFrames)
-	l.MaxGIFWork = min(l.MaxGIFWork, d.MaxGIFWork)
+	l.MaxGIFFrames = min(l.MaxGIFFrames, GIFFrameCeiling)
+	l.MaxGIFWork = min(l.MaxGIFWork, GIFWorkCeiling)
 	return l
 }
 
@@ -93,7 +97,7 @@ func preflight(raw []byte, limits Limits) (string, image.Config, error) {
 			return "", image.Config{}, err
 		}
 	case "gif":
-		if err := inspectGIF(raw, cfg, limits); err != nil {
+		if err := walkGIF(raw, cfg, limits, nil); err != nil {
 			return "", image.Config{}, err
 		}
 	case "png", "webp":
@@ -104,10 +108,10 @@ func preflight(raw []byte, limits Limits) (string, image.Config, error) {
 	return format, cfg, nil
 }
 
-// inspectGIF walks framing and skips data sub-blocks without allocating or
+// walkGIF walks framing and skips data sub-blocks without allocating or
 // decompressing pixels. Count logical canvas pixels per frame (including
 // offset/sparse frames), as well as bounding all decoded frame allocations.
-func inspectGIF(raw []byte, cfg image.Config, limits Limits) error {
+func walkGIF(raw []byte, cfg image.Config, limits Limits, visit func(header, frame []byte) error) error {
 	if len(raw) < 13 {
 		return ErrImageFormat
 	}
@@ -129,6 +133,7 @@ func inspectGIF(raw []byte, cfg image.Config, limits Limits) error {
 		return false
 	}
 	skipPalette(raw[10])
+	headerEnd, start := pos, pos
 	canvas := uint64(cfg.Width) * uint64(cfg.Height)
 	frames := 0
 	var framePixels uint64
@@ -199,6 +204,12 @@ func inspectGIF(raw []byte, cfg image.Config, limits Limits) error {
 			if !skipBlocks() {
 				return ErrImageFormat
 			}
+			if visit != nil {
+				if err := visit(raw[:headerEnd], raw[start:pos]); err != nil {
+					return err
+				}
+			}
+			start = pos
 		default:
 			return ErrImageFormat
 		}

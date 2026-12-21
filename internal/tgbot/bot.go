@@ -46,6 +46,7 @@ type Manager struct {
 	httpCli      *http.Client
 	pollCli      *http.Client
 
+	menuMu      sync.Mutex
 	mu          sync.Mutex
 	activeToken string
 	cancelFn    context.CancelFunc
@@ -229,6 +230,11 @@ func (m *Manager) tgCall(ctx context.Context, token, method string, payload any)
 		return nil, fmt.Errorf("连接 Telegram API 失败")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests && (method == "setMyCommands" || method == "deleteMyCommands") {
+		var v menuResponse
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&v)
+		return nil, v.rateLimit()
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, fmt.Errorf("Bot Token 无效")
 	}
@@ -255,6 +261,7 @@ func (m *Manager) pollLoop(ctx context.Context, token string) {
 	var meRes struct {
 		OK     bool `json:"ok"`
 		Result struct {
+			ID       int64  `json:"id"`
 			Username string `json:"username"`
 		} `json:"result"`
 	}
@@ -275,6 +282,9 @@ func (m *Manager) pollLoop(ctx context.Context, token string) {
 	m.mu.Unlock()
 	log.Printf("Telegram 机器人已上线: @%s", meRes.Result.Username)
 
+	if meRes.Result.ID > 0 {
+		go m.menuLoop(ctx, token, meRes.Result.ID)
+	}
 	var offset int64
 	for {
 		select {

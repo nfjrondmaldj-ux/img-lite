@@ -18,6 +18,8 @@ type BootConfig struct {
 }
 
 type ImageResources struct {
+	GIFFrames   int    `json:"gif_frames,omitempty"`
+	GIFWork     uint64 `json:"gif_work,omitempty"`
 	Mode        string `json:"mode"`
 	MaxPixels   uint64 `json:"max_pixels"`
 	MaxSide     int    `json:"max_side"`

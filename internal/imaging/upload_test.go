@@ -12,7 +12,7 @@ import (
 func TestGIFUploadLimits(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxSide, limits.MaxPixels, limits.MaxMemory = 8192, 32_000_000, 1024<<20
-	limits.MaxGIFFrames, limits.MaxGIFWork = 200, 64_000_000
+	// Raising the static limits alone must not change animation limits.
 	if got := limits.forGIF().MaxMemory; got != 320<<20 {
 		t.Fatalf("GIF memory cap: %d", got)
 	}
