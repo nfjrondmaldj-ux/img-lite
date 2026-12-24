@@ -502,6 +502,9 @@ func decodeSettings(snap SettingsSnapshot) (model.SystemSettings, error) {
 	if cfg.OriginalUploadPolicy == "" {
 		cfg.OriginalUploadPolicy = "whitelist"
 	}
+	if cfg.URLFetchPolicy == "" {
+		cfg.URLFetchPolicy = "users"
+	}
 	if cfg.GuestMaxUploadMB <= 0 {
 		cfg.GuestMaxUploadMB = 5
 	}

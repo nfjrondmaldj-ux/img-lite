@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { UploadCloud, Copy, CheckCircle2, AlertCircle, Trash2, Sparkles, Lock, Globe } from 'lucide-vue-next'
+import { UploadCloud, Link2, Copy, CheckCircle2, AlertCircle, Trash2, Sparkles, Lock, Globe } from 'lucide-vue-next'
 import { FORMAT_OPTIONS, apiFetch, copyText, formatBytes, getLinkByFormat, notify } from '../api'
 import LightboxModal from './LightboxModal.vue'
 import CaptchaWidget from './CaptchaWidget.vue'
@@ -12,6 +12,7 @@ const props = defineProps({
   defaultWebp: Boolean,
   defaultWatermark: Boolean,
   canUploadOriginal: Boolean,
+  canUrlFetch: Boolean,
   maxSizeMb: Number,
   captchaProvider: String,
   captchaOnGuestUpload: Boolean,
@@ -22,6 +23,9 @@ const emit = defineEmits(['uploaded', 'session-invalid'])
 const albums = ref([])
 const dragging = ref(false)
 const fileInput = ref(null)
+const uploadMode = ref('file') // 'file' | 'url'
+const urlInput = ref('')
+const fetchingUrls = ref(false)
 const activeImage = ref(null)
 const guestCaptchaRef = ref(null)
 const emptyCaptcha = () => ({ captcha_id: '', captcha_code: '', turnstile_token: '' })
@@ -58,6 +62,13 @@ watch(() => uploadPreferenceValues(props.user), (next, previous) => {
 
 watch(() => props.canUploadOriginal, allowed => {
   if (!allowed) opts.convert_webp = true
+})
+
+watch(() => props.canUrlFetch, allowed => {
+  if (!allowed) {
+    uploadMode.value = 'file'
+    urlInput.value = ''
+  }
 })
 
 const queue = ref([]) // { id, name, size, status: 'uploading'|'done'|'error', error, result }
@@ -113,6 +124,9 @@ function invalidateUploads() {
   albums.value = []
   activeImage.value = null
   dragging.value = false
+  uploadMode.value = 'file'
+  urlInput.value = ''
+  fetchingUrls.value = false
   guestCaptchaData.value = emptyCaptcha()
   guestCaptchaPending.value = false
   pendingPrefs.clear()
@@ -260,6 +274,148 @@ async function handleFiles(fileList) {
   }
 }
 
+function parseUrlLines(raw) {
+  const seen = new Set()
+  const list = []
+  for (const line of String(raw || '').split(/[\r\n\s]+/)) {
+    const u = line.trim()
+    if (!u) continue
+    if (!seen.has(u)) {
+      seen.add(u)
+      list.push(u)
+    }
+  }
+  return list
+}
+
+function urlDisplayName(raw) {
+  try {
+    const u = new URL(raw)
+    const seg = u.pathname.split('/').filter(Boolean).pop()
+    if (seg) return decodeURIComponent(seg)
+    return u.hostname
+  } catch (_) {
+    return raw.slice(0, 48)
+  }
+}
+
+async function handleURLs() {
+  if (!mounted || !props.canUrlFetch || fetchingUrls.value) return
+  const generation = uploadGeneration
+  const owner = props.user ? String(props.user.id) : 'guest'
+  const current = () => isCurrent(generation)
+  let urls = parseUrlLines(urlInput.value)
+  if (!urls.length) {
+    return notify('请输入至少一条 http:// 或 https:// 链接', 'error')
+  }
+  const invalid = urls.find(u => !/^https?:\/\//i.test(u))
+  if (invalid) {
+    return notify(`链接格式无效：${invalid.slice(0, 60)}`, 'error')
+  }
+
+  const captcha = needGuestCaptcha.value ? guestCaptchaData.value : null
+  if (captcha) {
+    if (urls.length !== 1) return notify('游客验证每次只可转存一条链接，请保留一条', 'error')
+    if (guestCaptchaPending.value) return notify('请等待当前请求结束，再完成新的验证', 'error')
+    const ready = props.captchaProvider === 'turnstile'
+      ? !!captcha.turnstile_token
+      : !!(captcha.captcha_id && captcha.captcha_code.trim())
+    if (!ready) return notify('请先完成新的游客验证', 'error')
+    guestCaptchaPending.value = true
+    guestCaptchaData.value = emptyCaptcha()
+  }
+
+  const maxBatch = captcha ? 1 : 10
+  if (urls.length > maxBatch) {
+    urls = urls.slice(0, maxBatch)
+    notify(`单次最多批量转存 ${maxBatch} 条链接，已自动截取前 ${maxBatch} 条`)
+  }
+
+  try {
+    uploadController ??= new AbortController()
+  } catch (_) {}
+  const signal = uploadController?.signal
+
+  fetchingUrls.value = true
+  const batchResults = []
+  try {
+    for (const rawUrl of urls) {
+      if (!current()) return
+      const item = reactive({
+        id: qSeq++,
+        name: urlDisplayName(rawUrl),
+        size: 0,
+        status: 'uploading',
+        phase: 'receiving',
+        error: '',
+        result: null
+      })
+      queue.value.unshift(item)
+
+      const body = {
+        url: rawUrl,
+        strategy_id: Number(opts.strategy_id) || 0,
+        album_id: Number(opts.album_id) || 0,
+        visibility: opts.visibility,
+        convert_webp: opts.convert_webp,
+        watermark: opts.watermark,
+        ...(captcha ? {
+          captcha_id: captcha.captcha_id || '',
+          captcha_code: captcha.captcha_code || '',
+          turnstile_token: captcha.turnstile_token || ''
+        } : {})
+      }
+      const options = { method: 'POST', body, signal, headers: { 'X-Upload-Owner': owner } }
+      let stop
+      try {
+        const bytes = crypto.getRandomValues(new Uint8Array(16))
+        const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+        stop = watchUpload(id, item)
+        options.headers['X-Upload-Id'] = id
+      } catch (_) {}
+
+      try {
+        const res = await apiFetch('/api/app/upload-url', options)
+        if (!current()) return
+        item.status = 'done'
+        item.result = res
+        batchResults.push(res)
+      } catch (e) {
+        if (!current()) return
+        if (e.status === 401) {
+          invalidateUploads()
+          emit('session-invalid')
+          return
+        }
+        item.status = 'error'
+        item.error = e.message
+        notify(`${item.name}: ${e.message}`, 'error')
+      } finally {
+        stop?.()
+        if (captcha && current()) {
+          guestCaptchaData.value = emptyCaptcha()
+          guestCaptchaPending.value = false
+          guestCaptchaRef.value?.refresh()
+        }
+      }
+    }
+
+    if (current() && batchResults.length > 0) {
+      urlInput.value = ''
+      emit('uploaded')
+      if (opts.auto_copy) {
+        const joined = batchResults.map(img => getLinkByFormat(img, opts.copy_format)).join('\n')
+        const fmtObj = FORMAT_OPTIONS.find(f => f.key === opts.copy_format)
+        await copyText(joined, `转存完成！已自动复制 ${batchResults.length} 张图的 ${fmtObj?.short || opts.copy_format} 代码`, current)
+      } else {
+        notify(`成功转存 ${batchResults.length} 张图片`)
+      }
+    }
+  } finally {
+    if (current()) fetchingUrls.value = false
+  }
+}
+
 function onDrop(e) {
   dragging.value = false
   if (e.dataTransfer?.files?.length) {
@@ -376,24 +532,76 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Tactile Drop & Paste Zone -->
-    <div
-      @dragover.prevent="dragging = true"
-      @dragleave.prevent="dragging = false"
-      @drop.prevent="onDrop"
-      @click="fileInput?.click()"
-      :class="dragging ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 scale-[1.005]' : 'border-slate-300/90 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 dark:hover:border-indigo-500'"
-      class="border-2 border-dashed rounded-2xl p-10 sm:p-14 text-center cursor-pointer transition-all duration-200 shadow-xs">
-      <input ref="fileInput" type="file" accept="image/*" :multiple="!needGuestCaptcha" class="hidden" @change="handleFiles($event.target.files); $event.target.value = ''" />
-      <div class="w-14 h-14 mx-auto rounded-2xl bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-4">
-        <UploadCloud class="w-7 h-7" />
+    <!-- Main Upload Area (with optional URL import mode tab) -->
+    <div class="space-y-3">
+      <div v-if="canUrlFetch" role="tablist" aria-label="上传方式" class="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80">
+        <button type="button" role="tab" :aria-selected="uploadMode === 'file'" @click="uploadMode = 'file'"
+          :class="uploadMode === 'file' ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-2xs font-semibold' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'"
+          class="px-3.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition">
+          <UploadCloud class="w-3.5 h-3.5" /> 本地文件上传
+        </button>
+        <button type="button" role="tab" :aria-selected="uploadMode === 'url'" @click="uploadMode = 'url'"
+          :class="uploadMode === 'url' ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-2xs font-semibold' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'"
+          class="px-3.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition">
+          <Link2 class="w-3.5 h-3.5" /> 网络链接转存
+        </button>
       </div>
-      <h2 class="text-base sm:text-lg font-semibold">
-        {{ needGuestCaptcha ? '拖拽一张图片' : '拖拽多张图片' }}到这里、点击选择，或直接按 <kbd class="px-2 py-0.5 text-xs font-mono rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700">Ctrl + V</kbd> 粘贴截图
-      </h2>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
-        单图最大 {{ maxSizeMb || 100 }} MB · 自动扶正方向并净除 EXIF 定位隐私 · 动态 GIF 自动原样保护
-      </p>
+
+      <!-- Tactile Drop & Paste Zone -->
+      <div
+        v-if="!canUrlFetch || uploadMode === 'file'"
+        @dragover.prevent="dragging = true"
+        @dragleave.prevent="dragging = false"
+        @drop.prevent="onDrop"
+        @click="fileInput?.click()"
+        :class="dragging ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 scale-[1.005]' : 'border-slate-300/90 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 dark:hover:border-indigo-500'"
+        class="border-2 border-dashed rounded-2xl p-10 sm:p-14 text-center cursor-pointer transition-all duration-200 shadow-xs">
+        <input ref="fileInput" type="file" accept="image/*" :multiple="!needGuestCaptcha" class="hidden" @change="handleFiles($event.target.files); $event.target.value = ''" />
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-4">
+          <UploadCloud class="w-7 h-7" />
+        </div>
+        <h2 class="text-base sm:text-lg font-semibold">
+          {{ needGuestCaptcha ? '拖拽一张图片' : '拖拽多张图片' }}到这里、点击选择，或直接按 <kbd class="px-2 py-0.5 text-xs font-mono rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700">Ctrl + V</kbd> 粘贴截图
+        </h2>
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
+          单图最大 {{ maxSizeMb || 100 }} MB · 自动扶正方向并净除 EXIF 定位隐私 · 动态 GIF 自动原样保护
+        </p>
+      </div>
+
+      <!-- Remote URL Import Panel -->
+      <div
+        v-else
+        class="border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-2xl p-6 sm:p-8 shadow-xs space-y-4">
+        <div class="flex items-start gap-3">
+          <div class="w-11 h-11 rounded-2xl bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+            <Link2 class="w-5 h-5" />
+          </div>
+          <div class="space-y-1">
+            <h2 class="text-base font-semibold">通过网络链接转存图片</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              支持图片直链（JPG / PNG / WebP / GIF）及普通网页链接（自动提取 <code class="font-mono">og:image</code> 封面图）。{{ needGuestCaptcha ? '游客每次可转存 1 条链接。' : '每行一条，单次最多批量 10 条。' }}
+            </p>
+          </div>
+        </div>
+        <textarea
+          v-model="urlInput"
+          :rows="needGuestCaptcha ? 2 : 5"
+          :disabled="fetchingUrls"
+          placeholder="https://example.com/photo.jpg&#10;https://example.com/article"
+          class="w-full px-3.5 py-2.5 text-xs font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+        ></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-[11px] text-slate-400">单图最大 {{ maxSizeMb || 100 }} MB · 自动拦截内网地址与本图床自身域名</span>
+          <div class="flex items-center gap-2">
+            <button type="button" :disabled="fetchingUrls || !urlInput" @click="urlInput = ''" class="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition">
+              清空
+            </button>
+            <button type="button" :disabled="fetchingUrls" @click="handleURLs" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm shadow-indigo-600/20 inline-flex items-center gap-1.5 disabled:opacity-50 transition">
+              <Link2 class="w-3.5 h-3.5" /> {{ fetchingUrls ? '转存中…' : '开始转存' }}
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Batch Copy Bar + Upload Results -->

@@ -40,6 +40,7 @@ type SystemSettings struct {
 	AllowRegister         bool            `json:"allow_register"`
 	RequireInvite         bool            `json:"require_invite"`
 	OriginalUploadPolicy  string          `json:"original_upload_policy"` // "whitelist", "all_users", "admin_only"
+	URLFetchPolicy        string          `json:"url_fetch_policy"`       // "off", "admin_only", "users", "all"
 	DefaultQuotaMB        int64           `json:"default_quota_mb"`
 	MaxUploadSizeMB       int64           `json:"max_upload_size_mb"`
 	PathTemplate          string          `json:"path_template"` // e.g. "{Y}/{m}/{d}/{uniq}"
@@ -120,6 +121,19 @@ func (cfg SystemSettings) AllowsOriginal(u *User) bool {
 	}
 }
 
+func (cfg SystemSettings) AllowsURLFetch(u *User) bool {
+	switch cfg.URLFetchPolicy {
+	case "off":
+		return false
+	case "admin_only":
+		return u != nil && u.Role == "admin"
+	case "all":
+		return u != nil || cfg.AllowGuestUpload
+	default: // "users"
+		return u != nil
+	}
+}
+
 const DefaultAIModPrompt = `你是一个严格的图床内容安全审核员。请检查图片是否包含以下违规内容：
 1. 色情、裸露或露骨成人内容 (NSFW)；
 2. 赌博、博彩、色情引流、刷单诈骗等贴片文字小广告；
@@ -135,6 +149,7 @@ func DefaultSettings() SystemSettings {
 		AllowRegister:        false,
 		RequireInvite:        true,
 		OriginalUploadPolicy: "whitelist",
+		URLFetchPolicy:       "users",
 		DefaultQuotaMB:       2048,
 		MaxUploadSizeMB:      100,
 		PathTemplate:         "{Y}/{m}/{d}/{uniq}",

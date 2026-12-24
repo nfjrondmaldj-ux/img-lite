@@ -29,7 +29,7 @@ const (
 )
 
 func commands(level menuLevel) []botCommand {
-	list := []botCommand{{"start", "开始使用"}, {"help", "使用帮助"}, {"bind", "绑定图床账号"}, {"me", "账号信息与存储配额"}, {"mode", "切换原图与压缩模式"}, {"albums", "选择默认相册"}}
+	list := []botCommand{{"start", "开始使用"}, {"help", "使用帮助"}, {"bind", "绑定图床账号"}, {"me", "账号信息与存储配额"}, {"mode", "切换原图与压缩模式"}, {"albums", "选择默认相册"}, {"fetch", "通过链接转存网络图片"}}
 	if level >= menuRead {
 		list = append(list, botCommand{"admin", "管理面板"}, botCommand{"stats", "站点概况"}, botCommand{"today", "今日数据"}, botCommand{"status", "上传状态"}, botCommand{"user", "查询用户（附编号或用户名）"})
 	}

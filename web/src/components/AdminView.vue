@@ -25,6 +25,7 @@ const cfg = reactive({
   allow_register: false,
   require_invite: true,
   original_upload_policy: 'whitelist',
+  url_fetch_policy: 'users',
   default_quota_mb: 2048,
   max_upload_size_mb: 100,
   path_template: '{Y}/{m}/{d}/{uniq}',
@@ -103,7 +104,7 @@ async function loadSettings() {
 }
 
 const settingsTabFields = {
-  general: ['site_name', 'path_template', 'max_upload_size_mb', 'default_quota_mb', 'original_upload_policy',
+  general: ['site_name', 'path_template', 'max_upload_size_mb', 'default_quota_mb', 'original_upload_policy', 'url_fetch_policy',
     'allow_guest_upload', 'allow_register', 'require_invite', 'convert_to_webp', 'image_quality',
     'watermark_enabled', 'watermark_type', 'watermark_text', 'watermark_position', 'watermark_opacity',
     'watermark_size', 'watermark_color', 'hotlink_mode', 'hotlink_allow_empty', 'hotlink_domains'],
@@ -550,6 +551,15 @@ onMounted(() => {
               <option value="whitelist">管理员 + 指定授权用户可传无损原图（推荐）</option>
               <option value="all_users">所有已登录注册用户均可传无损原图</option>
               <option value="admin_only">仅管理员可传无损原图</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-500 mb-1">网络链接转存权限（网页端与 Telegram 机器人共用）</label>
+            <select v-model="cfg.url_fetch_policy" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
+              <option value="off">关闭（禁止所有人通过链接转存）</option>
+              <option value="admin_only">仅管理员可用</option>
+              <option value="users">全部登录用户可用（默认，对游客隐藏）</option>
+              <option value="all">所有用户（含游客，需同时开启游客上传并受限流保护）</option>
             </select>
           </div>
           <div class="flex flex-wrap items-center gap-4 pt-4">

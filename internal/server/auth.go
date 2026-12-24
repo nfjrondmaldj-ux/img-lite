@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,8 +42,10 @@ type Server struct {
 	tgBot       *tgbot.Manager
 	rateMu      sync.Mutex
 	loginFail   map[string][]int64
-	uploadOnce  sync.Once
-	uploadGate  *imageAdmission
+	uploadOnce      sync.Once
+	uploadGate      *imageAdmission
+	remoteIPAllowed func(netip.Addr) bool
+	remoteLookup    func(context.Context, string) ([]netip.Addr, error)
 }
 
 func New(store *db.Store, webFS fs.FS) *Server {
@@ -98,6 +101,12 @@ func New(store *db.Store, webFS fs.FS) *Server {
 			return CanUploadOriginal(u, s.store.GetSettings())
 		},
 		s.telegramUploadStatus,
+	)
+	s.tgBot.SetURLFetch(
+		s.handleTelegramURLFetch,
+		func(u *model.User) bool {
+			return s.store.GetSettings().AllowsURLFetch(u)
+		},
 	)
 
 	cfg := store.GetSettings()

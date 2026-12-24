@@ -80,7 +80,7 @@ func TestMenuStartup(t *testing.T) {
 			}
 			names = append(names, item.Command)
 		}
-		if strings.Join(names, ",") != "start,help,bind,me,mode,albums" {
+		if strings.Join(names, ",") != "start,help,bind,me,mode,albums,fetch" {
 			t.Fatal(names)
 		}
 	case <-ctx.Done():
@@ -177,7 +177,7 @@ func TestMenuScopes(t *testing.T) {
 	}
 	sync("") // normal binding alone cannot get an admin menu
 	m.admin.grants = map[int64]adminGrant{u.ID: {id: id}}
-	const ro = "start,help,bind,me,mode,albums,admin,stats,today,status,user"
+	const ro = "start,help,bind,me,mode,albums,fetch,admin,stats,today,status,user"
 	const rw = ro + ",adminwrite"
 	var raw string
 	if err := s.DB().QueryRow(`SELECT v FROM settings WHERE k='system'`).Scan(&raw); err != nil {

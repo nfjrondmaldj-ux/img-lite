@@ -39,6 +39,8 @@ type bindEntry struct {
 type Manager struct {
 	store        *db.Store
 	onUpload     UploadHandler
+	onURLFetch   URLFetchHandler
+	canURLFetch  CanURLFetchChecker
 	onDelete     DeleteHandler
 	onToggle     ToggleVisHandler
 	canOriginal  CanOriginalChecker
@@ -445,7 +447,7 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 			modeDesc = "💎 默认保留无损原图 (净除 EXIF)"
 		}
 		help := fmt.Sprintf(
-			"👋 已绑定账号：<b>%s</b>\n当前上传模式：<b>%s</b>\n\n<b>使用方式：</b>\n1️⃣ 直接发照片或发送图片文件即可入库并获取论坛链接（注：TG「照片」会被电报客户端预压缩，需 100%% 原画质请在 TG 选「以文件发送」）\n2️⃣ 单次临时覆盖：图片附言带 <code>/raw</code> 强制原图，带 <code>/webp</code> 强制转 WebP，带 <code>#相册名</code> 归入指定相册\n\n<b>常用指令：</b>\n/mode — 切换默认原图 / 默认压缩模式\n/albums — 选择默认上传相册\n/me — 查看存储配额与统计",
+			"👋 已绑定账号：<b>%s</b>\n当前上传模式：<b>%s</b>\n\n<b>使用方式：</b>\n1️⃣ 直接发照片或发送图片文件即可入库并获取论坛链接（注：TG「照片」会被电报客户端预压缩，需 100%% 原画质请在 TG 选「以文件发送」）\n2️⃣ 直接发送纯图片/网页链接（或 <code>/fetch 链接</code>）即可自动识别并转存到图床（支持转发纯链接消息，单次最多 5 个）\n3️⃣ 单次临时覆盖：附带 <code>/raw</code> 强制原图，带 <code>/webp</code> 强制转 WebP，带 <code>#相册名</code> 归入指定相册\n\n<b>常用指令：</b>\n/fetch — 通过链接转存网络图片\n/mode — 切换默认原图 / 默认压缩模式\n/albums — 选择默认上传相册\n/me — 查看存储配额与统计",
 			html.EscapeString(u.Username), modeDesc,
 		)
 		if u.Role == "admin" && m.adminMessageAllowed(ctx, token, msg) {
@@ -542,6 +544,7 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 	}
 
 	if fileID == "" {
+		m.handleURLFetchMessage(ctx, token, msg, u, account, txt, canOrig, isDefOrig)
 		return
 	}
 
@@ -585,19 +588,38 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 
 	img, err := m.onUpload(ctx, account, u, fileName, rawBytes, targetAlbumID, wantOriginal)
 	if err != nil {
-		message := "❌ 上传处理失败，请稍后重试。"
-		switch {
-		case errors.Is(err, db.ErrImageCommitUnknown):
-			message = "⚠️ 无法确认是否已保存，请先检查图库，避免重复上传。"
-		case errors.Is(err, imaging.ErrImageLimit):
-			message = "❌ 图片超过站点处理限制。"
-		case errors.Is(err, ErrUploadBusy), errors.Is(err, context.DeadlineExceeded):
-			message = "❌ 暂时无法处理图片，请稍后重试。"
-		}
-		m.sendHTML(ctx, token, chatID, msg.MessageID, message, nil)
+		m.sendHTML(ctx, token, chatID, msg.MessageID, tgUploadErrorText(err), nil)
 		return
 	}
+	m.replyUploadedImage(ctx, token, chatID, msg.MessageID, img)
+}
 
+func tgUploadErrorText(err error) string {
+	switch {
+	case errors.Is(err, db.ErrImageCommitUnknown):
+		return "⚠️ 无法确认是否已保存，请先检查图库，避免重复上传。"
+	case errors.Is(err, imaging.ErrImageLimit):
+		return "❌ 图片超过站点处理限制。"
+	case errors.Is(err, ErrURLForbidden):
+		return "🔒 当前站点未对您的账号开放网络链接转存功能。"
+	case errors.Is(err, ErrURLInvalid):
+		return "❌ 链接格式无效，仅支持 http:// 或 https:// 公网地址。"
+	case errors.Is(err, ErrURLBlocked):
+		return "❌ 目标地址不允许访问（已拦截内网或本机域名）。"
+	case errors.Is(err, ErrURLNotImage):
+		return "❌ 目标链接不是受支持的图片格式（JPG / PNG / WebP / GIF）。"
+	case errors.Is(err, ErrURLNoOGImage):
+		return "❌ 该网页未找到可提取的封面图（og:image / twitter:image）。"
+	case errors.Is(err, ErrURLFetchFailed):
+		return "❌ 无法拉取远端资源，可能超时、被防盗链拦截或目标站异常。"
+	case errors.Is(err, ErrUploadBusy), errors.Is(err, context.DeadlineExceeded):
+		return "❌ 暂时无法处理图片，请稍后重试。"
+	default:
+		return "❌ 上传处理失败，请稍后重试。"
+	}
+}
+
+func (m *Manager) replyUploadedImage(ctx context.Context, token string, chatID, replyTo int64, img *model.Image) {
 	savedInfo := humanBytes(img.SizeBytes)
 	if img.OriginSizeBytes > img.SizeBytes {
 		pct := (img.OriginSizeBytes - img.SizeBytes) * 100 / img.OriginSizeBytes
@@ -624,7 +646,7 @@ func (m *Manager) handleMessage(ctx context.Context, token string, msg *tgMessag
 			},
 		},
 	}
-	m.sendHTML(ctx, token, chatID, msg.MessageID, reply, kb)
+	m.sendHTML(ctx, token, chatID, replyTo, reply, kb)
 }
 
 func (m *Manager) albumBtnLabel(active bool, name string) string {

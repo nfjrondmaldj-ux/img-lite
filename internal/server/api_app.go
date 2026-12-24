@@ -68,6 +68,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"convert_to_webp":         cfg.ConvertToWebP,
 		"watermark_enabled":       cfg.WatermarkEnabled,
 		"can_upload_original":     CanUploadOriginal(u, cfg),
+		"can_url_fetch":           cfg.AllowsURLFetch(u),
+		"url_fetch_policy":        cfg.URLFetchPolicy,
 		"captcha_provider":        cfg.CaptchaProvider,
 		"captcha_on_register":     cfg.CaptchaOnRegister,
 		"captcha_on_guest_upload": cfg.CaptchaOnGuestUpload,
@@ -1123,6 +1125,13 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	if cfg.MaxUploadSizeMB < 1 || cfg.MaxUploadSizeMB > 100 || cfg.GuestMaxUploadMB < 1 || cfg.GuestMaxUploadMB > 100 {
 		writeAppErr(w, 400, "单图大小请设置为 1 至 100 MiB")
 		return
+	}
+	if !validURLFetchPolicy(cfg.URLFetchPolicy) {
+		writeAppErr(w, 400, "无效的网络链接转存权限")
+		return
+	}
+	if cfg.URLFetchPolicy == "" {
+		cfg.URLFetchPolicy = "users"
 	}
 	if err := validateNetwork(&cfg); err != nil {
 		writeAppErr(w, http.StatusBadRequest, err.Error())

@@ -41,6 +41,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Authenticated User SPA API
 	mux.HandleFunc("POST /api/app/upload", s.handleAppUpload)
+	mux.HandleFunc("POST /api/app/upload-url", s.handleAppUploadURL)
 	mux.HandleFunc("GET /api/app/stats", s.handleStats)
 	mux.HandleFunc("GET /api/app/images", s.handleListImages)
 	mux.HandleFunc("PATCH /api/app/images/batch", s.handleBatchImages)

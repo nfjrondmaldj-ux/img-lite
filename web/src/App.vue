@@ -25,6 +25,7 @@ const maxUploadSizeMb = ref(100)
 const convertToWebp = ref(true)
 const watermarkEnabled = ref(false)
 const canUploadOriginal = ref(false)
+const canUrlFetch = ref(false)
 const captchaProvider = ref('builtin')
 const captchaOnRegister = ref(true)
 const captchaOnGuestUpload = ref(false)
@@ -86,6 +87,7 @@ async function loadBootstrap(showLoading = true) {
     convertToWebp.value = res.convert_to_webp
     watermarkEnabled.value = res.watermark_enabled
     canUploadOriginal.value = !!res.can_upload_original
+    canUrlFetch.value = !!res.can_url_fetch
     captchaProvider.value = res.captcha_provider || 'builtin'
     captchaOnRegister.value = !!res.captcha_on_register
     captchaOnGuestUpload.value = !!res.captcha_on_guest_upload
@@ -128,6 +130,7 @@ function onUploadSessionInvalid() {
   user.value = null
   stats.value = null
   canUploadOriginal.value = false
+  canUrlFetch.value = false
   currentTab.value = 'upload'
 }
 
@@ -180,6 +183,7 @@ async function logout() {
     user.value = null
     stats.value = null
     canUploadOriginal.value = false
+    canUrlFetch.value = false
     currentTab.value = 'upload'
     notify('已安全退出')
   } catch (e) {
@@ -314,6 +318,7 @@ onMounted(() => {
         :default-webp="convertToWebp"
         :default-watermark="watermarkEnabled"
         :can-upload-original="canUploadOriginal"
+        :can-url-fetch="canUrlFetch"
         :max-size-mb="maxUploadSizeMb"
         :captcha-provider="captchaProvider"
         :captcha-on-guest-upload="captchaOnGuestUpload"
