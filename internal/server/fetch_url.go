@@ -64,7 +64,7 @@ func (f *fetchedRemoteFile) Close() {
 
 func validURLFetchPolicy(p string) bool {
 	switch p {
-	case "", "off", "admin_only", "users", "all":
+	case "off", "admin_only", "users", "all":
 		return true
 	default:
 		return false
@@ -220,6 +220,8 @@ func (s *Server) remoteHTTPClient(blockedHosts map[string]struct{}) *http.Client
 		Transport: transport,
 		Timeout:   remoteFetchTotalTime,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// net/http may synthesize a full URL including the previous query.
+			req.Header.Del("Referer")
 			if len(via) >= remoteFetchMaxHops {
 				return errURLFetchFailed
 			}
@@ -230,10 +232,11 @@ func (s *Server) remoteHTTPClient(blockedHosts map[string]struct{}) *http.Client
 			req.Header.Del("Cookie")
 			if len(via) > 0 {
 				prev := via[len(via)-1]
-				if ref := prev.Header.Get("Referer"); ref != "" {
-					if strings.HasPrefix(strings.ToLower(ref), "https://") && strings.EqualFold(req.URL.Scheme, "http") {
-						req.Header.Del("Referer")
-					} else {
+				// Only the cover request sets an explicit origin. Never restore it after a downgrade.
+				ref := prev.Referer()
+				if ref != "" && ref == via[0].Referer() && !(prev.URL.Scheme == "https" && req.URL.Scheme == "http") {
+					if origin, err := url.Parse(ref); err == nil && origin.Host != "" && ref == origin.Scheme+"://"+origin.Host+"/" &&
+						(origin.Scheme == "http" || (origin.Scheme == "https" && req.URL.Scheme == "https")) {
 						req.Header.Set("Referer", ref)
 					}
 				}
@@ -381,12 +384,11 @@ func (s *Server) fetchRemoteOnce(ctx context.Context, client *http.Client, targe
 		return nil, errURLFetchFailed
 	}
 
-	headBuf := make([]byte, 4096)
-	n, readErr := io.ReadFull(resp.Body, headBuf)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+	// A short clean body is fine; a transport-level unexpected EOF is not.
+	head, readErr := io.ReadAll(io.LimitReader(resp.Body, min(4096, maxBytes+1)))
+	if readErr != nil {
 		return nil, mapRemoteFetchErr(readErr)
 	}
-	head := headBuf[:n]
 
 	if isSupportedImagePrefix(head) {
 		tmp, size, err := saveLimitedTemp(head, resp.Body, maxBytes)
@@ -404,7 +406,9 @@ func (s *Server) fetchRemoteOnce(ctx context.Context, client *http.Client, targe
 		var htmlBuf bytes.Buffer
 		htmlBuf.Write(head)
 		if restLimit := int64(remoteFetchMaxHTML - len(head)); restLimit > 0 {
-			_, _ = io.Copy(&htmlBuf, io.LimitReader(resp.Body, restLimit))
+			if _, err := io.Copy(&htmlBuf, io.LimitReader(resp.Body, restLimit)); err != nil {
+				return nil, mapRemoteFetchErr(err)
+			}
 		}
 		_ = resp.Body.Close()
 
@@ -459,14 +463,18 @@ func extractHTMLCoverImage(doc []byte, base *url.URL) string {
 	bestURL := ""
 
 	s := string(doc)
-	lower := strings.ToLower(s)
 	pos := 0
 	for pos < len(s) {
-		idx := strings.Index(lower[pos:], "<meta")
+		idx := strings.IndexByte(s[pos:], '<')
 		if idx < 0 {
 			break
 		}
 		start := pos + idx
+		// Match on the original bytes: Unicode case folding can change byte offsets.
+		if len(s)-start < 5 || !strings.EqualFold(s[start:start+5], "<meta") {
+			pos = start + 1
+			continue
+		}
 		// Ensure tag boundary (<meta followed by whitespace or > or /).
 		after := start + 5
 		if after < len(s) && s[after] != ' ' && s[after] != '\t' && s[after] != '\n' && s[after] != '\r' && s[after] != '/' && s[after] != '>' {
@@ -650,7 +658,7 @@ func (s *Server) handleAppUploadURL(w http.ResponseWriter, r *http.Request) {
 	}
 	if u == nil {
 		if err := s.checkGuestLimit(ip, cfg); err != nil {
-			writeAppErr(w, http.StatusBadRequest, err.Error())
+			writeAppErr(w, imageUploadStatus(err), err.Error())
 			return
 		}
 		if err := s.verifyCaptchaIfNeeded(r.Context(), cfg, cfg.CaptchaOnGuestUpload, req.CaptchaID, req.CaptchaCode, req.TurnstileToken, ip); err != nil {
@@ -663,6 +671,7 @@ func (s *Server) handleAppUploadURL(w http.ResponseWriter, r *http.Request) {
 			writeAppErr(w, http.StatusUnauthorized, "账号不可用")
 			return
 		}
+		u = current
 		if current.QuotaBytes > 0 && current.UsedBytes >= current.QuotaBytes {
 			writeAppErr(w, http.StatusBadRequest, "您的存储配额已满，请清理旧图或联系管理员扩容")
 			return
@@ -689,6 +698,14 @@ func (s *Server) handleAppUploadURL(w http.ResponseWriter, r *http.Request) {
 	defer progress("")
 
 	maxBytes := uploadByteLimit(cfg, u)
+	if u == nil {
+		if err := s.guestFetch.take(ip, cfg); err != nil {
+			writeAppErr(w, imageUploadStatus(err), err.Error())
+			return
+		}
+	} else if u.QuotaBytes > 0 {
+		maxBytes = min(maxBytes, u.QuotaBytes-u.UsedBytes)
+	}
 	fetched, err := s.fetchRemoteImage(r.Context(), req.URL, maxBytes, s.blockedFetchHosts(cfg, r.Host))
 	if err != nil {
 		writeAppErr(w, s.observeImageUploadFailure(err), err.Error())
@@ -697,6 +714,7 @@ func (s *Server) handleAppUploadURL(w http.ResponseWriter, r *http.Request) {
 	defer fetched.Close()
 
 	img, err := s.processUpload(r.Context(), s.baseURL(r), ip, u, fetched.filename, nil, fetched.file, fetched.size, UploadOverrides{
+		fetched:     true,
 		progress:    progress,
 		StrategyID:  req.StrategyID,
 		AlbumID:     req.AlbumID,
@@ -716,7 +734,14 @@ func (s *Server) handleTelegramURLFetch(ctx context.Context, account db.TGAccoun
 	if readErr != nil {
 		return nil, tgbot.ErrUploadBusy
 	}
-	if !cfg.AllowsURLFetch(u) {
+	if u == nil {
+		return nil, tgbot.ErrURLForbidden
+	}
+	u, readErr = s.store.GetUserByID(u.ID)
+	if readErr != nil {
+		return nil, tgbot.ErrUploadBusy
+	}
+	if u.Status != "active" || !cfg.AllowsURLFetch(u) {
 		return nil, tgbot.ErrURLForbidden
 	}
 
@@ -728,6 +753,12 @@ func (s *Server) handleTelegramURLFetch(ctx context.Context, account db.TGAccoun
 	defer release()
 
 	maxBytes := uploadByteLimit(cfg, u)
+	if u.QuotaBytes > 0 {
+		if u.UsedBytes >= u.QuotaBytes {
+			return nil, imaging.ErrImageLimit
+		}
+		maxBytes = min(maxBytes, u.QuotaBytes-u.UsedBytes)
+	}
 	fetched, err := s.fetchRemoteImage(ctx, rawURL, maxBytes, s.blockedFetchHosts(cfg, ""))
 	if err != nil {
 		s.observeImageUploadFailure(err)
@@ -741,6 +772,7 @@ func (s *Server) handleTelegramURLFetch(ctx context.Context, account db.TGAccoun
 	}
 	base, _ := siteurl.Normalize(cfg.SiteURL)
 	img, err := s.processUpload(ctx, base, "telegram", u, fetched.filename, nil, fetched.file, fetched.size, UploadOverrides{
+		fetched:     true,
 		tgAccount:   &account,
 		AlbumID:     albumID,
 		Visibility:  "public",

@@ -304,13 +304,24 @@ async function handleURLs() {
   const generation = uploadGeneration
   const owner = props.user ? String(props.user.id) : 'guest'
   const current = () => isCurrent(generation)
-  let urls = parseUrlLines(urlInput.value)
+  const submitted = urlInput.value
+  const urls = parseUrlLines(submitted)
   if (!urls.length) {
     return notify('请输入至少一条 http:// 或 https:// 链接', 'error')
   }
   const invalid = urls.find(u => !/^https?:\/\//i.test(u))
   if (invalid) {
     return notify(`链接格式无效：${invalid.slice(0, 60)}`, 'error')
+  }
+
+  // Bootstrap lists visible strategies in the server's default selection order.
+  const strategies = props.strategies || []
+  const strategy = opts.strategy_id === 0
+    ? strategies.find(st => st.is_default) || strategies[0]
+    : strategies.find(st => st.id === opts.strategy_id)
+  const strategyId = strategy?.id
+  if (!Number.isSafeInteger(strategyId) || strategyId <= 0) {
+    return notify('存储策略不可用，请刷新后重新选择', 'error')
   }
 
   const captcha = needGuestCaptcha.value ? guestCaptchaData.value : null
@@ -327,7 +338,6 @@ async function handleURLs() {
 
   const maxBatch = captcha ? 1 : 10
   if (urls.length > maxBatch) {
-    urls = urls.slice(0, maxBatch)
     notify(`单次最多批量转存 ${maxBatch} 条链接，已自动截取前 ${maxBatch} 条`)
   }
 
@@ -336,10 +346,12 @@ async function handleURLs() {
   } catch (_) {}
   const signal = uploadController?.signal
 
+  const batch = { ...opts }
+  const succeeded = new Set()
   fetchingUrls.value = true
   const batchResults = []
   try {
-    for (const rawUrl of urls) {
+    for (const rawUrl of urls.slice(0, maxBatch)) {
       if (!current()) return
       const item = reactive({
         id: qSeq++,
@@ -354,11 +366,11 @@ async function handleURLs() {
 
       const body = {
         url: rawUrl,
-        strategy_id: Number(opts.strategy_id) || 0,
-        album_id: Number(opts.album_id) || 0,
-        visibility: opts.visibility,
-        convert_webp: opts.convert_webp,
-        watermark: opts.watermark,
+        strategy_id: strategyId,
+        album_id: Number(batch.album_id) || 0,
+        visibility: batch.visibility,
+        convert_webp: batch.convert_webp,
+        watermark: batch.watermark,
         ...(captcha ? {
           captcha_id: captcha.captcha_id || '',
           captcha_code: captcha.captcha_code || '',
@@ -377,9 +389,13 @@ async function handleURLs() {
       try {
         const res = await apiFetch('/api/app/upload-url', options)
         if (!current()) return
+        if (typeof res?.key !== 'string' || !/^[abcdefghijkmnpqrstuvwxyz23456789]{26}$/.test(res.key)) {
+          throw new Error('转存响应缺少有效图片标识，请核对图库后再试')
+        }
         item.status = 'done'
         item.result = res
         batchResults.push(res)
+        succeeded.add(rawUrl)
       } catch (e) {
         if (!current()) return
         if (e.status === 401) {
@@ -401,12 +417,14 @@ async function handleURLs() {
     }
 
     if (current() && batchResults.length > 0) {
-      urlInput.value = ''
+      if (urlInput.value === submitted) {
+        urlInput.value = urls.filter(url => !succeeded.has(url)).join('\n')
+      }
       emit('uploaded')
-      if (opts.auto_copy) {
-        const joined = batchResults.map(img => getLinkByFormat(img, opts.copy_format)).join('\n')
-        const fmtObj = FORMAT_OPTIONS.find(f => f.key === opts.copy_format)
-        await copyText(joined, `转存完成！已自动复制 ${batchResults.length} 张图的 ${fmtObj?.short || opts.copy_format} 代码`, current)
+      if (batch.auto_copy) {
+        const joined = batchResults.map(img => getLinkByFormat(img, batch.copy_format)).join('\n')
+        const fmtObj = FORMAT_OPTIONS.find(f => f.key === batch.copy_format)
+        await copyText(joined, `转存完成！已自动复制 ${batchResults.length} 张图的 ${fmtObj?.short || batch.copy_format} 代码`, current)
       } else {
         notify(`成功转存 ${batchResults.length} 张图片`)
       }

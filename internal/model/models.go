@@ -129,8 +129,10 @@ func (cfg SystemSettings) AllowsURLFetch(u *User) bool {
 		return u != nil && u.Role == "admin"
 	case "all":
 		return u != nil || cfg.AllowGuestUpload
-	default: // "users"
+	case "users":
 		return u != nil
+	default:
+		return false
 	}
 }
 

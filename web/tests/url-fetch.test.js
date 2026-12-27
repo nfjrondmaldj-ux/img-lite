@@ -36,6 +36,31 @@ test('UploadView hides URL fetch tab when canUrlFetch is false and shows it when
   assert.match(userHtml, /通过网络链接转存图片/)
 })
 
+test('logout reloads guest permissions from bootstrap', async t => {
+  const { default: App } = await vite.ssrLoadModule('/src/App.vue')
+  for (const [key, value] of Object.entries({ localStorage: { getItem: () => null }, window: { location: { pathname: '/' } }, document: {} })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key])
+  }
+  const paths = []
+  t.mock.method(globalThis, 'fetch', async path => {
+    paths.push(path)
+    return Response.json({ data: { user: null, can_url_fetch: true, allow_guest_upload: true } })
+  })
+  let state
+  await renderToString(createSSRApp({ ...App, setup(props, ctx) {
+    state = App.setup(props, ctx)
+    state.user.value = { id: 1 }
+    return state
+  } }))
+  await state.logout()
+  assert.deepEqual(paths, ['/api/app/logout', '/api/app/bootstrap'])
+  assert.equal(state.canUrlFetch.value, true)
+  assert.equal(state.allowGuestUpload.value, true)
+  assert.equal(state.user.value, null)
+})
+
 test('AdminView exposes all four url_fetch_policy options and saves the field', async t => {
   const requests = []
   t.mock.method(globalThis, 'fetch', async (_path, options) => {

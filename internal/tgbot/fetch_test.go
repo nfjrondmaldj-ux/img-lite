@@ -70,13 +70,15 @@ func TestHandleMessageURLFetch(t *testing.T) {
 	}
 
 	var fetched []string
+	var target int64
 	var replies []string
 	var allow = true
 	var fetchErr error
 
 	m := NewManager(s, nil, nil, nil, func(*model.User) bool { return true }, nil)
 	m.activeToken = token
-	m.SetURLFetch(func(_ context.Context, _ db.TGAccount, _ *model.User, rawURL string, _ int64, _ bool) (*model.Image, error) {
+	m.SetURLFetch(func(_ context.Context, _ db.TGAccount, _ *model.User, rawURL string, albumID int64, _ bool) (*model.Image, error) {
+		target = albumID
 		fetched = append(fetched, rawURL)
 		if fetchErr != nil {
 			return nil, fetchErr
@@ -136,6 +138,60 @@ func TestHandleMessageURLFetch(t *testing.T) {
 	if len(fetched) != 5 {
 		t.Fatalf("expected cap at 5 urls, got %d: %v", len(fetched), fetched)
 	}
+
+	defaults, err := s.CreateAlbum(u.ID, "Default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.CreateAlbum(u.ID, "Travel", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := s.CreateAlbum(u.ID, "Travel  Photos", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`UPDATE users SET tg_album_id = ? WHERE id = ?`, defaults.ID, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		text string
+		want int64
+	}{
+		{"https://e.test/a", defaults.ID},
+		{"/fetch https://e.test/a #travel", other.ID},
+		{"/fetch https://e.test/a #Travel  Photos", full.ID},
+		{"/fetch@mybot #Travel  Photos /raw https://e.test/a", full.ID},
+	} {
+		fetched = nil
+		send(&tgMessage{Text: tc.text})
+		if len(fetched) != 1 || target != tc.want {
+			t.Errorf("%s: fetched=%v album=%d want=%d", tc.text, fetched, target, tc.want)
+		}
+	}
+	checkRejected := func(text, reason string) {
+		t.Helper()
+		fetched, replies = nil, nil
+		send(&tgMessage{Text: text})
+		if len(fetched) != 0 || len(replies) != 1 || !strings.Contains(replies[0], reason) {
+			t.Errorf("%s: fetched=%v replies=%v", text, fetched, replies)
+		}
+	}
+	checkRejected("https://e.test/a https://e.test/b #missing", "相册不存在")
+	checkRejected("/fetch #Travel Missing https://e.test/a", "相册不存在")
+	checkRejected("/fetch https://e.test/a #Travel #Default", "相册")
+	checkRejected("/fetch # https://e.test/a", "相册")
+	checkRejected("/fetch #Travel https://e.test/a Photos", "相册")
+	for _, name := range []string{"travel", "Default"} {
+		if _, err := s.CreateAlbum(u.ID, name, ""); err != nil {
+			t.Fatal(err)
+		}
+		checkRejected("/fetch https://e.test/a #"+name, "相册")
+	}
+	if _, err := s.DB().Exec(`ALTER TABLE albums RENAME TO unavailable_albums`); err != nil {
+		t.Fatal(err)
+	}
+	checkRejected("/fetch https://e.test/a #Travel", "相册查询失败")
 
 	// 5. Sanitized error reply for blocked SSRF URL.
 	fetched, replies, fetchErr = nil, nil, ErrURLBlocked

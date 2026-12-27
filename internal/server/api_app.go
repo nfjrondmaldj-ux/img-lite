@@ -1103,9 +1103,10 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 	// Decode into the current snapshot so partial saves cannot erase trust.
 	req := struct {
 		model.SystemSettings
-		Revision    string  `json:"network_revision"`
-		Verified    bool    `json:"image_domain_verified"`
-		BotRevision *string `json:"tg_bot_revision"`
+		Revision    string          `json:"network_revision"`
+		Verified    bool            `json:"image_domain_verified"`
+		BotRevision *string         `json:"tg_bot_revision"`
+		FetchPolicy json.RawMessage `json:"url_fetch_policy"`
 	}{SystemSettings: current}
 	// Match GET for legacy limits before applying explicitly submitted values.
 	req.MaxUploadSizeMB = uploadByteLimit(current, &model.User{}) >> 20
@@ -1126,12 +1127,13 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 		writeAppErr(w, 400, "单图大小请设置为 1 至 100 MiB")
 		return
 	}
-	if !validURLFetchPolicy(cfg.URLFetchPolicy) {
-		writeAppErr(w, 400, "无效的网络链接转存权限")
-		return
-	}
-	if cfg.URLFetchPolicy == "" {
-		cfg.URLFetchPolicy = "users"
+	if req.FetchPolicy != nil {
+		var policy string
+		if json.Unmarshal(req.FetchPolicy, &policy) != nil || !validURLFetchPolicy(policy) {
+			writeAppErr(w, 400, "无效的网络链接转存权限")
+			return
+		}
+		cfg.URLFetchPolicy = policy
 	}
 	if err := validateNetwork(&cfg); err != nil {
 		writeAppErr(w, http.StatusBadRequest, err.Error())

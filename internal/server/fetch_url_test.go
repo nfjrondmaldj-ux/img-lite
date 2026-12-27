@@ -298,6 +298,18 @@ func TestUploadURLPolicyAndBootstrap(t *testing.T) {
 		t.Fatalf("user under users policy: got %d, want 200 (%s)", rec.Code, rec.Body.String())
 	}
 
+	private, err := store.SaveStrategy(model.Strategy{Name: "restricted", Driver: "local", AdminOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{private.ID, private.ID + 1, -1} {
+		selected := fmt.Sprintf(`{"url":%q,"strategy_id":%d}`, ts.URL+"/pic.png", id)
+		rec := reqWithUser(http.MethodPost, "/api/app/upload-url", selected, usr)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "存储策略") {
+			t.Errorf("unavailable strategy %d: got %d", id, rec.Code)
+		}
+	}
+
 	// "admin_only": user gets 403, admin gets 200.
 	setPolicy("admin_only", true, false)
 	if rec := reqWithUser(http.MethodPost, "/api/app/upload-url", body, usr); rec.Code != http.StatusForbidden {

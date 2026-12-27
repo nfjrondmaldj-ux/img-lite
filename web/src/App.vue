@@ -188,9 +188,11 @@ async function logout() {
     notify('已安全退出')
   } catch (e) {
     notify(e.message, 'error')
+    return
   } finally {
     loggingOut.value = false
   }
+  await loadBootstrap()
 }
 
 onMounted(() => {

@@ -617,6 +617,9 @@ func (s *Store) ListAlbums(userID int64) ([]model.Album, error) {
 		}
 		out = append(out, a)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	for i := range out {
 		_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE album_id = ?`, out[i].ID).Scan(&out[i].ImageCount)
 		if out[i].CoverKey == "" {
@@ -869,18 +872,25 @@ func (s *Store) InsertImage(img *model.Image) error {
 }
 
 func (s *Store) InsertImageContext(ctx context.Context, img *model.Image) error {
-	return s.insertImage(ctx, img, nil, false)
+	return s.insertImage(ctx, img, nil, false, false)
 }
 
 func (s *Store) InsertUploadImage(ctx context.Context, img *model.Image, original bool) error {
-	return s.insertImage(ctx, img, nil, original)
+	return s.insertImage(ctx, img, nil, original, false)
 }
 
 func (s *Store) InsertTGImage(ctx context.Context, img *model.Image, account TGAccount, original bool) error {
-	return s.insertImage(ctx, img, &account, original)
+	return s.insertImage(ctx, img, &account, original, false)
 }
 
-func (s *Store) insertImage(ctx context.Context, img *model.Image, account *TGAccount, original bool) error {
+var ErrURLFetchChanged = errors.New("转存权限已变化，请刷新后重试")
+
+// InsertFetchedImage revalidates the fetch policy under the same locks as the debit and insert.
+func (s *Store) InsertFetchedImage(ctx context.Context, img *model.Image, account *TGAccount, original bool) error {
+	return s.insertImage(ctx, img, account, original, true)
+}
+
+func (s *Store) insertImage(ctx context.Context, img *model.Image, account *TGAccount, original, fetched bool) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	opts, lock := s.tgWriteOptions()
@@ -897,15 +907,18 @@ func (s *Store) insertImage(ctx context.Context, img *model.Image, account *TGAc
 		if img.UserID != u.ID {
 			return sql.ErrNoRows
 		}
+		if fetched && !cfg.AllowsURLFetch(u) {
+			return ErrURLFetchChanged
+		}
 		if original && !cfg.AllowsOriginal(u) {
 			return ErrOriginalPermissionChanged
 		}
-	} else if original {
-		if err := s.lockOriginalUploadPermission(ctx, tx, lock, img.UserID); err != nil {
+	} else if original || fetched {
+		if err := s.lockUploadPermission(ctx, tx, lock, img.UserID, original, fetched); err != nil {
 			return err
 		}
 	}
-	if (account != nil || original) && s.driver == "mysql" {
+	if (account != nil || original || fetched) && s.driver == "mysql" {
 		// Acquire the table metadata lock before checking the storage engine.
 		rows, err := tx.QueryContext(ctx, `SELECT id FROM images WHERE id = 0 FOR UPDATE`)
 		if err != nil {
@@ -936,9 +949,21 @@ func (s *Store) insertImage(ctx context.Context, img *model.Image, account *TGAc
 		}
 	}
 	if img.AlbumID != 0 {
+		if fetched && img.UserID <= 0 {
+			return sql.ErrNoRows
+		}
 		var album int64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM albums WHERE id = ? AND user_id = ?`+lock, img.AlbumID, img.UserID).Scan(&album); err != nil {
 			return err
+		}
+		if fetched && s.driver == "mysql" {
+			var engine string
+			if err := tx.QueryRowContext(ctx, `SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'albums'`).Scan(&engine); err != nil {
+				return err
+			}
+			if engine != "InnoDB" {
+				return sql.ErrNoRows
+			}
 		}
 	}
 	res, err := tx.ExecContext(ctx,
@@ -970,8 +995,8 @@ func (s *Store) insertImage(ctx context.Context, img *model.Image, account *TGAc
 
 // Take settings before the user row, matching settings and Telegram writes.
 // On SQLite acquire the write lock before reading either value.
-func (s *Store) lockOriginalUploadPermission(ctx context.Context, tx *sql.Tx, lock string, userID int64) error {
-	if userID <= 0 {
+func (s *Store) lockUploadPermission(ctx context.Context, tx *sql.Tx, lock string, userID int64, original, fetched bool) error {
+	if userID < 0 || (userID == 0 && original) {
 		return ErrOriginalPermissionChanged
 	}
 	if lock == "" {
@@ -989,18 +1014,30 @@ func (s *Store) lockOriginalUploadPermission(ctx context.Context, tx *sql.Tx, lo
 	if err != nil {
 		return err
 	}
-	var u model.User
-	var grant int
-	err = tx.QueryRowContext(ctx, `SELECT role, status, allow_original FROM users WHERE id = ?`+lock, userID).Scan(&u.Role, &u.Status, &grant)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrOriginalPermissionChanged
+	if fetched && !snap.exists {
+		return ErrURLFetchChanged
 	}
-	if err != nil {
-		return err
-	}
-	u.AllowOriginal = grant == 1
-	if u.Status != "active" || !cfg.AllowsOriginal(&u) {
-		return ErrOriginalPermissionChanged
+	if userID == 0 {
+		if !fetched || !cfg.AllowsURLFetch(nil) {
+			return ErrURLFetchChanged
+		}
+	} else {
+		var u model.User
+		var grant int
+		err = tx.QueryRowContext(ctx, `SELECT role, status, allow_original FROM users WHERE id = ?`+lock, userID).Scan(&u.Role, &u.Status, &grant)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOriginalPermissionChanged
+		}
+		if err != nil {
+			return err
+		}
+		u.AllowOriginal = grant == 1
+		if fetched && (u.Status != "active" || !cfg.AllowsURLFetch(&u)) {
+			return ErrURLFetchChanged
+		}
+		if original && (u.Status != "active" || !cfg.AllowsOriginal(&u)) {
+			return ErrOriginalPermissionChanged
+		}
 	}
 	if s.driver == "mysql" {
 		var engines int
@@ -1256,10 +1293,12 @@ func (s *Store) PopExpiredGuestImages(cutoffUnix int64) ([]model.Image, error) {
 	return targets, nil
 }
 
-// GuestUploadCountSince counts how many images a guest IP uploaded since cutoffUnix.
+// GuestUploadCountSince returns a nonnegative success count, or -1 on query failure.
 func (s *Store) GuestUploadCountSince(ip string, cutoffUnix int64) int {
 	var cnt int
-	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = 0 AND uploader_ip = ? AND created_at >= ?`, ip, cutoffUnix).Scan(&cnt)
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM images WHERE user_id = 0 AND uploader_ip = ? AND created_at >= ?`, ip, cutoffUnix).Scan(&cnt); err != nil {
+		return -1
+	}
 	return cnt
 }
 

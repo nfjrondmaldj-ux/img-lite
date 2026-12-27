@@ -76,39 +76,51 @@ func parseURLFetchMessage(text string) (urls []string, explicit bool, rawMod *bo
 	first := tokens[0]
 	if first == "/fetch" || strings.HasPrefix(first, "/fetch@") {
 		explicit = true
+		text = text[len(first):]
 		tokens = tokens[1:]
 	} else if strings.HasPrefix(first, "/") && first != "/raw" && first != "/orig" && first != "/webp" {
 		return nil, false, nil, "", false
 	}
 
 	seen := make(map[string]struct{}, len(tokens))
+	// Only explicit commands allow a multi-word tag. Preserve the original
+	// spacing until a URL or modifier ends the name.
+	inAlbum := false
 	for _, tok := range tokens {
+		gap, rest, _ := strings.Cut(text, tok)
+		text = rest
 		switch tok {
 		case "/raw", "/orig":
+			inAlbum = false
 			v := true
 			rawMod = &v
 			continue
 		case "/webp":
+			inAlbum = false
 			v := false
 			rawMod = &v
 			continue
 		}
-		if strings.HasPrefix(tok, "#") && len(tok) > 1 {
-			if albumTag == "" {
-				albumTag = strings.TrimPrefix(tok, "#")
+		if strings.HasPrefix(tok, "#") {
+			if tok == "#" || albumTag != "" {
+				return nil, explicit, nil, "", explicit
 			}
+			albumTag = tok[1:]
+			inAlbum = explicit
 			continue
 		}
 		if cleaned, valid := cleanCandidateURL(tok); valid {
+			inAlbum = false
 			if _, dup := seen[cleaned]; !dup {
 				seen[cleaned] = struct{}{}
 				urls = append(urls, cleaned)
 			}
 			continue
 		}
-		if !explicit {
-			return nil, false, nil, "", false
+		if !inAlbum {
+			return nil, explicit, nil, "", explicit
 		}
+		albumTag += gap + tok
 	}
 
 	if explicit {
@@ -151,12 +163,24 @@ func (m *Manager) handleURLFetchMessage(ctx context.Context, token string, msg *
 
 	targetAlbumID := u.TGAlbumID
 	if albumTag != "" {
-		albums, _ := m.store.ListAlbums(u.ID)
+		albums, err := m.store.ListAlbums(u.ID)
+		if err != nil {
+			m.sendHTML(ctx, token, msg.Chat.ID, msg.MessageID, "❌ 相册查询失败，未转存，请稍后重试。", nil)
+			return true
+		}
+		targetAlbumID = 0
 		for _, al := range albums {
 			if strings.EqualFold(al.Name, albumTag) {
+				if targetAlbumID != 0 {
+					m.sendHTML(ctx, token, msg.Chat.ID, msg.MessageID, "❌ 相册名不唯一，未转存，请先重命名。", nil)
+					return true
+				}
 				targetAlbumID = al.ID
-				break
 			}
+		}
+		if targetAlbumID <= 0 {
+			m.sendHTML(ctx, token, msg.Chat.ID, msg.MessageID, "❌ 指定的相册不存在，未转存，请检查相册名。", nil)
+			return true
 		}
 	}
 

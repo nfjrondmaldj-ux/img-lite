@@ -38,6 +38,7 @@ func imageUploadStatus(err error) int {
 }
 
 type UploadOverrides struct {
+	fetched     bool          // Set only by the Web and Telegram URL handlers.
 	tgAccount   *db.TGAccount // internal; required for Bot uploads
 	progress    func(string)
 	StrategyID  int64
@@ -138,16 +139,32 @@ func (s *Server) PopulateImageLinks(r *http.Request, img *model.Image, strategyM
 
 func (s *Server) checkGuestLimit(ip string, cfg model.SystemSettings) error {
 	nowUnix := time.Now().Unix()
-	if cfg.GuestPerMinLimit > 0 && s.store.GuestUploadCountSince(ip, nowUnix-60) >= cfg.GuestPerMinLimit {
-		return fmt.Errorf("游客上传频率过快（每分钟最多 %d 张），请稍后再试", cfg.GuestPerMinLimit)
+	if cfg.GuestPerMinLimit > 0 {
+		n := s.store.GuestUploadCountSince(ip, nowUnix-60)
+		if n < 0 {
+			return errImageBusy
+		}
+		if n >= cfg.GuestPerMinLimit {
+			return fmt.Errorf("游客上传频率过快（每分钟最多 %d 张），请稍后再试", cfg.GuestPerMinLimit)
+		}
 	}
-	if cfg.GuestPerDayLimit > 0 && s.store.GuestUploadCountSince(ip, nowUnix-86400) >= cfg.GuestPerDayLimit {
-		return fmt.Errorf("您今日的游客上传额度已用完（每日最多 %d 张）", cfg.GuestPerDayLimit)
+	if cfg.GuestPerDayLimit > 0 {
+		n := s.store.GuestUploadCountSince(ip, nowUnix-86400)
+		if n < 0 {
+			return errImageBusy
+		}
+		if n >= cfg.GuestPerDayLimit {
+			return fmt.Errorf("您今日的游客上传额度已用完（每日最多 %d 张）", cfg.GuestPerDayLimit)
+		}
 	}
 	return nil
 }
 
 func (s *Server) commitUpload(ctx context.Context, img *model.Image, original bool) error {
+	return s.commitUploadSource(ctx, img, original, UploadOverrides{})
+}
+
+func (s *Server) commitUploadSource(ctx context.Context, img *model.Image, original bool, ov UploadOverrides) error {
 	if img.UserID == 0 {
 		// Recheck and insert under one short per-instance lock; never hold it across storage I/O.
 		gate := s.imageGate()
@@ -164,6 +181,12 @@ func (s *Server) commitUpload(ctx context.Context, img *model.Image, original bo
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if ov.fetched {
+		return s.store.InsertFetchedImage(ctx, img, ov.tgAccount, original)
+	}
+	if ov.tgAccount != nil {
+		return s.store.InsertTGImage(ctx, img, *ov.tgAccount, original)
 	}
 	return s.store.InsertUploadImage(ctx, img, original)
 }
@@ -262,12 +285,18 @@ func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *
 	var st *model.Strategy
 	var err error
 	targetStrategyID := ov.StrategyID
+	if ov.fetched && targetStrategyID < 0 {
+		return nil, errors.New("指定的存储策略不可用")
+	}
 	if targetStrategyID <= 0 && u != nil && u.DefaultStrategyID > 0 {
 		targetStrategyID = u.DefaultStrategyID
 	}
 	if targetStrategyID > 0 {
 		st, err = s.store.GetStrategy(targetStrategyID)
 		if err != nil || (st.AdminOnly && !isAdmin) {
+			if ov.fetched {
+				return nil, errors.New("指定的存储策略不可用")
+			}
 			st = nil
 		}
 	}
@@ -279,7 +308,7 @@ func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *
 	}
 
 	albumID := ov.AlbumID
-	if albumID > 0 {
+	if !ov.fetched && albumID > 0 {
 		if u == nil {
 			albumID = 0
 		} else if al, err := s.store.GetAlbum(albumID); err != nil || al.UserID != u.ID {
@@ -432,13 +461,7 @@ func (s *Server) processUpload(ctx context.Context, base, uploaderIP string, u *
 		CreatedAt:       now.Unix(),
 	}
 
-	var commitErr error
-	if ov.tgAccount != nil {
-		commitErr = s.store.InsertTGImage(ctx, img, *ov.tgAccount, !convertWebP)
-	} else {
-		commitErr = s.commitUpload(ctx, img, !convertWebP)
-	}
-	if err := commitErr; err != nil {
+	if err := s.commitUploadSource(ctx, img, !convertWebP, ov); err != nil {
 		if errors.Is(err, db.ErrImageCommitUnknown) {
 			return nil, err
 		}

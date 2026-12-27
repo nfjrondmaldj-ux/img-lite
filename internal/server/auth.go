@@ -42,6 +42,7 @@ type Server struct {
 	tgBot       *tgbot.Manager
 	rateMu      sync.Mutex
 	loginFail   map[string][]int64
+	guestFetch  guestFetchLimiter
 	uploadOnce      sync.Once
 	uploadGate      *imageAdmission
 	remoteIPAllowed func(netip.Addr) bool

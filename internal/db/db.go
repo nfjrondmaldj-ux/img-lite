@@ -469,9 +469,21 @@ func (s *Store) ReadSettingsForUpdate(ctx context.Context) (model.SystemSettings
 func decodeSettings(snap SettingsSnapshot) (model.SystemSettings, error) {
 	cfg := model.DefaultSettings()
 	if snap.exists {
-		stored := persistedSettings{SystemSettings: &cfg}
+		// Only a missing policy inherits the legacy users default. In particular,
+		// JSON null would otherwise leave a preinitialized string unchanged.
+		stored := struct {
+			persistedSettings
+			Policy json.RawMessage `json:"url_fetch_policy"`
+		}{persistedSettings: persistedSettings{SystemSettings: &cfg}}
 		if err := json.Unmarshal([]byte(snap.raw), &stored); err != nil {
 			return model.DefaultSettings(), err
+		}
+		if stored.Policy != nil {
+			var policy string
+			if json.Unmarshal(stored.Policy, &policy) != nil {
+				policy = "off"
+			}
+			cfg.URLFetchPolicy = policy
 		}
 		if stored.Resources != nil {
 			// A missing field is legacy; explicit null or an incomplete zero value is not.
@@ -502,9 +514,7 @@ func decodeSettings(snap SettingsSnapshot) (model.SystemSettings, error) {
 	if cfg.OriginalUploadPolicy == "" {
 		cfg.OriginalUploadPolicy = "whitelist"
 	}
-	if cfg.URLFetchPolicy == "" {
-		cfg.URLFetchPolicy = "users"
-	}
+
 	if cfg.GuestMaxUploadMB <= 0 {
 		cfg.GuestMaxUploadMB = 5
 	}

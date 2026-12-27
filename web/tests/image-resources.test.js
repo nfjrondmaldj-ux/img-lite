@@ -178,6 +178,7 @@ function pendingUpload(t, poll) {
   t.mock.method(globalThis, 'fetch', async (url, opts) => {
     if (url === '/api/app/albums') return Response.json({ data: [{ id: 9, name: 'fixture album' }] })
     requests.push({ url, ...opts })
+    if (url === '/api/app/upload-url') return (await post.promise).clone()
     if (opts.method === 'POST') return post.promise
     if (opts.method === 'PUT') return Response.json({ ok: false, message: 'fixture save failed' }, { status: 500 })
     return Response.json({ data: await poll() })
@@ -226,6 +227,103 @@ function pendingUpload(t, poll) {
       return state
     }
   }
+}
+
+const fetchedKey = 'abcdefghijkmnpqrstuvwxyz23'
+const fetchedImage = { id: 1, key: fetchedKey, links: { url: `https://i.test/${fetchedKey}.webp` } }
+
+async function urlBatch(t, urls, strategies = [{ id: 4 }]) {
+  const batch = pendingUpload(t, () => 'waiting')
+  const user = ref({ id: 7 })
+  const view = await batch.render({ user, props: { strategies, canUrlFetch: true, canUploadOriginal: true }, startImmediately: false })
+  view.opts.auto_copy = false
+  view.urlInput.value = urls.join('\n')
+  const posts = () => batch.requests.filter(r => r.url === '/api/app/upload-url')
+  return { ...batch, user, view, posts }
+}
+
+test('URL batch uses submit-time options for every request', async t => {
+  const urls = ['https://e.test/a', 'https://e.test/b']
+  const { view, posts, post } = await urlBatch(t, urls)
+  const initial = { strategy_id: 4, album_id: 3, visibility: 'private', convert_webp: false, watermark: true }
+  Object.assign(view.opts, initial)
+  const done = view.handleURLs()
+  assert.equal(posts().length, 1)
+  Object.assign(view.opts, { strategy_id: 9, album_id: 8, visibility: 'public', convert_webp: true, watermark: false })
+  post.resolve(Response.json({ data: fetchedImage }))
+  await done
+  assert.deepEqual(posts().map(r => JSON.parse(r.body)), urls.map(url => ({ url, ...initial })))
+  assert.deepEqual(posts().map(r => r.headers['X-Upload-Owner']), ['7', '7'])
+  assert.equal(view.urlInput.value, '')
+})
+
+test('URL batch pins the visible default before the first request', async t => {
+  const strategies = [{ id: 2 }, { id: 7, is_default: true }]
+  const { view, posts, post } = await urlBatch(t, ['https://e.test/a', 'https://e.test/b'], strategies)
+  const done = view.handleURLs()
+  strategies.pop()
+  post.resolve(Response.json({ data: fetchedImage }))
+  await done
+  assert.deepEqual(posts().map(r => JSON.parse(r.body).strategy_id), [7, 7])
+})
+
+test('URL batch without available storage keeps input and sends nothing', async t => {
+  const url = 'https://e.test/a'
+  const { view, posts, post } = await urlBatch(t, [url], [])
+  post.resolve(Response.json({ data: fetchedImage }))
+  await view.handleURLs()
+  assert.equal(posts().length, 0)
+  assert.equal(view.urlInput.value, url)
+})
+
+for (const [name, response] of [
+  ['empty', new Response(null, { status: 204 })],
+  ['non-JSON', new Response('<html>login</html>')],
+  ['missing data', Response.json({ ok: true })],
+  ['missing key', Response.json({ data: {} })],
+  ['blank key', Response.json({ data: { key: ' ' } })],
+  ['short key', Response.json({ data: { key: fetchedKey.slice(1) } })],
+  ['invalid character in 26-character key', Response.json({ data: { key: `l${fetchedKey.slice(1)}` } })],
+  ['key with trailing newline', Response.json({ data: { key: `${fetchedKey}\n` } })],
+  ['non-string key', Response.json({ data: { key: 42 } })]
+]) {
+  test(`URL batch retains input on ${name}`, async t => {
+    const url = 'https://e.test/a'
+    const { view, post, events } = await urlBatch(t, [url])
+    post.resolve(response)
+    await view.handleURLs()
+    assert.equal(view.urlInput.value, url)
+    assert.equal(view.queue.value[0].status, 'error')
+    assert.deepEqual(events, [])
+  })
+}
+
+test('URL batch keeps failed and unprocessed links in order', async t => {
+  const urls = Array.from({ length: 12 }, (_, i) => `https://e.test/${i}`)
+  const { view, posts, post } = await urlBatch(t, urls)
+  post.resolve(Response.json({ data: fetchedImage }))
+  const fetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (path, opts) => {
+    const result = await fetch(path, opts)
+    return opts.body && JSON.parse(opts.body).url === urls[1] ? Response.json({}, { status: 400 }) : result
+  })
+  await view.handleURLs()
+  assert.equal(posts().length, 10)
+  assert.equal(view.urlInput.value, [urls[1], ...urls.slice(10)].join('\n'))
+})
+
+for (const switchUser of [false, true]) {
+  test(`URL batch preserves edits (switch user: ${switchUser})`, async t => {
+    const { view, post, user, events } = await urlBatch(t, ['https://e.test/a'])
+    const done = view.handleURLs()
+    if (switchUser) user.value = { id: 8 }
+    await flush()
+    view.urlInput.value = 'https://e.test/edited'
+    post.resolve(Response.json({ data: fetchedImage }))
+    await done
+    assert.equal(view.urlInput.value, 'https://e.test/edited')
+    assert.deepEqual(events, switchUser ? [] : ['uploaded'])
+  })
 }
 
 test('upload sends a random ID, polls only while pending and tolerates status errors', async t => {
